@@ -484,6 +484,11 @@ pub fn classify_private_key(plain_pkcs8_der: &[u8]) -> Result<(String, Option<&'
         "2.16.840.1.101.3.4.3.17" => ("ML-DSA-44".into(), Some("sign")),
         "2.16.840.1.101.3.4.3.18" => ("ML-DSA-65".into(), Some("sign")),
         "2.16.840.1.101.3.4.3.19" => ("ML-DSA-87".into(), Some("sign")),
+        // The other two legs of the composite identity (composite_sig).
+        crate::utils::OID_ED25519 => ("Ed25519".into(), Some(ROLE_SIGN_ED25519)),
+        crate::utils::OID_SLH_DSA_SHA2_128S => {
+            (crate::composite_sig::SLHDSA_ALGO.into(), Some(ROLE_SIGN_SLH))
+        }
         // id-ecPublicKey is shared by every EC curve — the actual curve is a
         // named-curve OID in the parameters. Only P-256 is supported; anything
         // else must fail here, not as a confusing derive/decrypt error later.
@@ -530,6 +535,19 @@ pub fn derive_public_from_private(
             let raw_priv =
                 crate::utils::unwrap_pqc_priv_from_pkcs8(plain_pkcs8_der, algo)?;
             let raw_pub = crate::backend::pqc_pub_from_priv_dsa(algo, &raw_priv)?;
+            let spki = crate::utils::wrap_pqc_pub_to_spki(&raw_pub, algo)?;
+            Ok((spki, raw_pub))
+        }
+        "Ed25519" => {
+            let seed = crate::utils::unwrap_pqc_priv_from_pkcs8(plain_pkcs8_der, algo)?;
+            let raw_pub = crate::composite_sig::ed25519_public_from_seed(&seed)?.to_vec();
+            let spki = crate::utils::wrap_pqc_pub_to_spki(&raw_pub, algo)?;
+            Ok((spki, raw_pub))
+        }
+        crate::composite_sig::SLHDSA_ALGO => {
+            let raw_priv = crate::utils::unwrap_pqc_priv_from_pkcs8(plain_pkcs8_der, algo)?;
+            // Recomputes PK.root from the seeds: a spliced root fails here.
+            let raw_pub = crate::composite_sig::slhdsa_public_from_private(&raw_priv)?;
             let spki = crate::utils::wrap_pqc_pub_to_spki(&raw_pub, algo)?;
             Ok((spki, raw_pub))
         }
@@ -627,20 +645,30 @@ pub fn unlock_and_verify_identity(
     algo: &str,
     passphrase: &str,
 ) -> Result<zeroize::Zeroizing<String>> {
+    let _plain = unlock_plain_pkcs8(rec, algo, passphrase)?;
+    let pem_str = std::str::from_utf8(&rec.encrypted_private_key_pem)
+        .map_err(|_| CryptoError::Parameter("keyring: stored key is not UTF-8 PEM".into()))?;
+    Ok(zeroize::Zeroizing::new(pem_str.to_string()))
+}
+
+/// Decrypt a stored identity to its plain PKCS#8 `PrivateKeyInfo`, after the
+/// same binding check as [`unlock_and_verify_identity`].
+fn unlock_plain_pkcs8(
+    rec: &MyIdentityRecord,
+    algo: &str,
+    passphrase: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     use sha3::{Digest, Sha3_256};
-    use zeroize::Zeroizing;
 
     let pem_str = std::str::from_utf8(&rec.encrypted_private_key_pem)
         .map_err(|_| CryptoError::Parameter("keyring: stored key is not UTF-8 PEM".into()))?;
     let der = crate::utils::unwrap_from_pem(pem_str, "PRIVATE KEY")?;
-    let plain = Zeroizing::new(
-        crate::utils::extract_raw_private_key(&der, Some(passphrase)).map_err(|e| {
-            CryptoError::Parameter(format!(
-                "could not unlock the keyring key (wrong passphrase, or the record \
-                 was replaced): {e}"
-            ))
-        })?,
-    );
+    let plain = crate::utils::extract_raw_private_key(&der, Some(passphrase)).map_err(|e| {
+        CryptoError::Parameter(format!(
+            "could not unlock the keyring key (wrong passphrase, or the record \
+             was replaced): {e}"
+        ))
+    })?;
     let (spki, raw_pub) = derive_public_from_private(&plain, algo)?;
     let fp: [u8; 32] = Sha3_256::digest(&raw_pub).into();
     if fp != rec.fingerprint || spki != rec.public_key_der {
@@ -651,7 +679,180 @@ pub fn unlock_and_verify_identity(
                 .into(),
         ));
     }
-    Ok(Zeroizing::new(pem_str.to_string()))
+    Ok(plain)
+}
+
+// ---------------------------------------------------------------------------
+// The composite (tri-key) identity: three `my_identities` rows under one
+// handle, used together by `composite_sig`.
+// ---------------------------------------------------------------------------
+
+/// Slot role of the Ed25519 leg of a composite identity.
+pub const ROLE_SIGN_ED25519: &str = "sign-ed25519";
+/// Slot role of the SLH-DSA leg of a composite identity.
+pub const ROLE_SIGN_SLH: &str = "sign-slh";
+/// `--key-algo` name that selects the whole composite identity.
+pub const TRI_ID_ALGO: &str = "tri-id";
+
+/// The `(role, algo)` of each row of a composite identity, in
+/// `composite_sig` order (Ed25519, ML-DSA, SLH-DSA). The ML-DSA leg lives in
+/// the ordinary `sign` role: it is a plain ML-DSA-87 key, and the composite
+/// signature's own domain separation (its message label and FIPS 204
+/// context) keeps its signatures apart from standalone ones.
+pub const TRI_ID_SLOTS: [(&str, &str); 3] = [
+    (ROLE_SIGN_ED25519, "Ed25519"),
+    ("sign", crate::composite_sig::MLDSA_ALGO),
+    (ROLE_SIGN_SLH, crate::composite_sig::SLHDSA_ALGO),
+];
+
+/// Wrap a freshly generated composite identity as three passphrase-encrypted
+/// records, each run through [`build_my_identity_record`] (the import path's
+/// validation), in [`TRI_ID_SLOTS`] order.
+pub fn tri_identity_records(
+    sk: &crate::composite_sig::TriSecretKey,
+    passphrase: &str,
+    added_at: u64,
+) -> Result<[MyIdentityRecord; 3]> {
+    let (ed, ml, slh) = sk.secret_parts();
+    let mut out = Vec::with_capacity(3);
+    for ((role, algo), raw) in TRI_ID_SLOTS.iter().zip([ed, ml, slh]) {
+        let enc = crate::utils::wrap_pqc_priv_to_pkcs8_encrypted(raw, algo, passphrase)?;
+        let pem = crate::utils::wrap_to_pem(&enc, "ENCRYPTED PRIVATE KEY");
+        let (got_algo, got_role, rec) =
+            build_my_identity_record(pem.as_bytes(), passphrase, None, added_at)?;
+        if got_algo != *algo || got_role != Some(*role) {
+            return Err(CryptoError::Parameter(format!(
+                "keyring: generated {algo} key classified as {got_algo}/{got_role:?}"
+            )));
+        }
+        out.push(rec);
+    }
+    out.try_into()
+        .map_err(|_| CryptoError::Parameter("keyring: tri-id needs three records".into()))
+}
+
+/// The raw public key a record's SPKI holds, checked against its algorithm.
+fn record_raw_pub(rec: &MyIdentityRecord, algo: &str) -> Result<Vec<u8>> {
+    crate::utils::unwrap_pqc_pub_from_spki(&rec.public_key_der, algo)
+}
+
+impl KeyringStore {
+    /// Store a composite identity's three rows under `handle` in ONE write
+    /// transaction, with the clobber protection of
+    /// [`KeyringStore::put_my_identity`] on every row: either all three land
+    /// or none does.
+    pub fn put_tri_identity(
+        &self,
+        handle: &str,
+        recs: &[MyIdentityRecord; 3],
+    ) -> Result<AddOutcome> {
+        let rows: Vec<(String, Vec<u8>, [u8; 32])> = TRI_ID_SLOTS
+            .iter()
+            .zip(recs)
+            .map(|((role, algo), rec)| {
+                Ok((my_identity_key(handle, role, algo)?, Self::encode_identity(rec), rec.fingerprint))
+            })
+            .collect::<Result<_>>()?;
+        let w = self.db.begin_write().map_err(map_err)?;
+        let mut existing = 0;
+        {
+            let mut t = w.open_table(MY_IDENTITIES).map_err(map_err)?;
+            for (key, _, fp) in &rows {
+                if let Some(v) = t.get(key.as_str()).map_err(map_err)? {
+                    let have = Self::decode_identity(v.value())?;
+                    if have.fingerprint != *fp {
+                        return Err(CryptoError::Parameter(format!(
+                            "keyring: slot {key:?} already holds a different key \
+                             ({}…) — remove-my-key it first",
+                            hex::encode(&have.fingerprint[..8])
+                        )));
+                    }
+                    existing += 1;
+                }
+            }
+            for (key, val, _) in &rows {
+                t.insert(key.as_str(), val.as_slice()).map_err(map_err)?;
+            }
+        }
+        w.commit().map_err(map_err)?;
+        Ok(if existing == rows.len() { AddOutcome::Updated } else { AddOutcome::Added })
+    }
+
+    /// The composite public key of `handle`, from the plaintext rows (no
+    /// passphrase). `None` when the handle has none of the three rows; an
+    /// error when it has only some, since a partial identity cannot sign.
+    pub fn get_tri_public(
+        &self,
+        handle: &str,
+    ) -> Result<Option<crate::composite_sig::TriPublicKey>> {
+        let mut pubs = Vec::with_capacity(3);
+        for (role, algo) in TRI_ID_SLOTS {
+            if let Some(rec) = self.get_my_identity(handle, role, algo)? {
+                pubs.push(record_raw_pub(&rec, algo)?);
+            }
+        }
+        match pubs.len() {
+            0 => Ok(None),
+            3 => Ok(Some(crate::composite_sig::TriPublicKey::from_parts(
+                &pubs[0], &pubs[1], &pubs[2],
+            )?)),
+            n => Err(CryptoError::Parameter(format!(
+                "keyring: {handle:?} holds {n} of the 3 composite identity keys \
+                 ({}) — remove-my-key --key-algo {TRI_ID_ALGO} and regenerate",
+                TRI_ID_SLOTS.map(|(r, a)| format!("{r}:{a}")).join(", ")
+            ))),
+        }
+    }
+
+    /// Unlock `handle`'s composite identity: decrypt all three rows under
+    /// `passphrase`, run each row's binding check, and rebuild the secret key
+    /// (which recomputes every public half once more).
+    pub fn unlock_tri_identity(
+        &self,
+        handle: &str,
+        passphrase: &str,
+    ) -> Result<crate::composite_sig::TriSecretKey> {
+        let public = self.get_tri_public(handle)?.ok_or_else(|| {
+            CryptoError::Parameter(format!(
+                "keyring: {handle:?} has no composite identity — create one with \
+                 --keyring-cmd gen-my-key --key-algo {TRI_ID_ALGO}"
+            ))
+        })?;
+        let mut raws = Vec::with_capacity(3);
+        for (role, algo) in TRI_ID_SLOTS {
+            let rec = self
+                .get_my_identity(handle, role, algo)?
+                .ok_or_else(|| CryptoError::Parameter("keyring: composite row vanished".into()))?;
+            let plain = unlock_plain_pkcs8(&rec, algo, passphrase)?;
+            raws.push(crate::utils::unwrap_pqc_priv_from_pkcs8(&plain, algo)?);
+        }
+        let sk = crate::composite_sig::TriSecretKey::from_parts(&raws[0], &raws[1], &raws[2])?;
+        if sk.public() != &public {
+            return Err(CryptoError::Parameter(
+                "keyring: composite identity rows do not belong together".into(),
+            ));
+        }
+        Ok(sk)
+    }
+
+    /// Remove all three rows of `handle`'s composite identity in one
+    /// transaction. Returns how many existed.
+    pub fn remove_tri_identity(&self, handle: &str) -> Result<usize> {
+        let keys: Vec<String> = TRI_ID_SLOTS
+            .iter()
+            .map(|(role, algo)| my_identity_key(handle, role, algo))
+            .collect::<Result<_>>()?;
+        let w = self.db.begin_write().map_err(map_err)?;
+        let mut n = 0;
+        {
+            let mut t = w.open_table(MY_IDENTITIES).map_err(map_err)?;
+            for key in &keys {
+                n += usize::from(t.remove(key.as_str()).map_err(map_err)?.is_some());
+            }
+        }
+        w.commit().map_err(map_err)?;
+        Ok(n)
+    }
 }
 
 /// What a v3 ciphertext header says about the keys needed to decrypt it.
@@ -1085,6 +1286,86 @@ mod tests {
         rec.public_key_der[40] ^= 1;
         let err = unlock_and_verify_identity(&rec, &algo, "pw-2").unwrap_err();
         assert!(err.to_string().contains("binding"), "{err}");
+    }
+
+    /// RFC 8410 §10.3's private key: our PKCS#8 framing must read it and
+    /// write it back byte for byte, and its public key is the one §10.1 shows.
+    #[test]
+    fn ed25519_pkcs8_matches_rfc8410() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let der = b64
+            .decode("MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC")
+            .unwrap();
+        assert_eq!(classify_private_key(&der).unwrap(), ("Ed25519".into(), Some(ROLE_SIGN_ED25519)));
+        let seed = crate::utils::unwrap_pqc_priv_from_pkcs8(&der, "Ed25519").unwrap();
+        assert_eq!(&crate::utils::wrap_pqc_priv_to_pkcs8(&seed, "Ed25519").unwrap()[..], &der[..]);
+        let (spki, _) = derive_public_from_private(&der, "Ed25519").unwrap();
+        assert_eq!(
+            spki,
+            b64.decode("MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=").unwrap()
+        );
+        // A bare (un-nested) seed is not RFC 8410 and is refused.
+        let mut flat = der.clone();
+        flat.splice(14..16, []);
+        flat[1] -= 2;
+        flat[13] -= 2;
+        assert!(crate::utils::unwrap_pqc_priv_from_pkcs8(&flat, "Ed25519").is_err());
+    }
+
+    #[test]
+    fn tri_identity_store_unlock_and_remove() {
+        use crate::composite_sig::{Profile, TriSecretKey};
+        let ks = KeyringStore::open(&tmp("tri")).unwrap();
+        assert!(ks.get_tri_public("me").unwrap().is_none());
+
+        let sk = TriSecretKey::generate().unwrap();
+        let recs = tri_identity_records(&sk, "pw-t", 9).unwrap();
+        // Each row classifies into its slot and is bound to its own key.
+        for ((role, algo), rec) in TRI_ID_SLOTS.iter().zip(&recs) {
+            let (a, r, _) = build_my_identity_record(&rec.encrypted_private_key_pem, "pw-t", None, 9)
+                .unwrap();
+            assert_eq!((a.as_str(), r), (*algo, Some(*role)));
+        }
+        assert_eq!(ks.put_tri_identity("me", &recs).unwrap(), AddOutcome::Added);
+        assert_eq!(ks.put_tri_identity("me", &recs).unwrap(), AddOutcome::Updated);
+        assert_eq!(ks.get_tri_public("me").unwrap().as_ref(), Some(sk.public()));
+
+        // Unlocked, it signs as the generated key.
+        let again = ks.unlock_tri_identity("me", "pw-t").unwrap();
+        let sig = again.sign(Profile::Offline, b"test", b"msg").unwrap();
+        sk.public().verify(Profile::Offline, b"test", b"msg", &sig).unwrap();
+        assert!(ks.unlock_tri_identity("me", "wrong").is_err());
+
+        // A second identity cannot clobber any row, and nothing is written.
+        let other = TriSecretKey::generate().unwrap();
+        let other_recs = tri_identity_records(&other, "pw-t", 9).unwrap();
+        assert!(ks.put_tri_identity("me", &other_recs).is_err());
+        assert_eq!(ks.get_tri_public("me").unwrap().as_ref(), Some(sk.public()));
+
+        // Removing one row leaves an incomplete identity, reported as such.
+        assert!(ks.remove_my_identity("me", ROLE_SIGN_SLH, crate::composite_sig::SLHDSA_ALGO).unwrap());
+        assert!(ks.get_tri_public("me").is_err());
+        assert!(ks.unlock_tri_identity("me", "pw-t").is_err());
+        assert_eq!(ks.remove_tri_identity("me").unwrap(), 2);
+        assert!(ks.get_tri_public("me").unwrap().is_none());
+    }
+
+    /// Rows from two identities (each valid on its own) make a third
+    /// identity with its own composite fingerprint — never one that passes
+    /// for either original, which is what peers pin.
+    #[test]
+    fn tri_identity_from_mixed_rows_is_a_different_identity() {
+        use crate::composite_sig::TriSecretKey;
+        let ks = KeyringStore::open(&tmp("tri-mix")).unwrap();
+        let (ska, skb) = (TriSecretKey::generate().unwrap(), TriSecretKey::generate().unwrap());
+        let [a0, _, a2] = tri_identity_records(&ska, "pw", 1).unwrap();
+        let [_, b1, _] = tri_identity_records(&skb, "pw", 1).unwrap();
+        ks.put_tri_identity("me", &[a0, b1, a2]).unwrap();
+        let pk = ks.get_tri_public("me").unwrap().unwrap();
+        assert_ne!(pk.fingerprint(), ska.public().fingerprint());
+        assert_ne!(pk.fingerprint(), skb.public().fingerprint());
+        assert_eq!(ks.unlock_tri_identity("me", "pw").unwrap().public(), &pk);
     }
 
     #[test]

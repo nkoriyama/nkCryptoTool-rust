@@ -120,9 +120,46 @@ pub fn signed_message(usage: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
     Ok(m)
 }
 
+/// Parse an SLH-DSA private key (`SK.seed ‖ SK.prf ‖ PK.seed ‖ PK.root`) and
+/// recompute `PK.root` from the seeds. The crate's `TryFrom` only copies the
+/// stored root, so without this a key whose public half was swapped would
+/// load and then sign under a root no verifier holds.
 fn slh_signing_key(bytes: &[u8]) -> Result<slh_dsa::SigningKey<Sha2_128s>> {
-    slh_dsa::SigningKey::<Sha2_128s>::try_from(bytes)
-        .map_err(|_| CryptoError::Parameter("composite: invalid SLH-DSA private key".into()))
+    let bad = || CryptoError::Parameter("composite: invalid SLH-DSA private key".into());
+    if bytes.len() != SLHDSA_PRIV_LEN {
+        return Err(bad());
+    }
+    let n = SLHDSA_N;
+    let derived = slh_dsa::SigningKey::<Sha2_128s>::slh_keygen_internal(
+        &bytes[..n],
+        &bytes[n..2 * n],
+        &bytes[2 * n..3 * n],
+    );
+    let stored_root = &bytes[3 * n..];
+    let derived_pub = derived.as_ref().to_vec();
+    if derived_pub[n..] != *stored_root {
+        return Err(bad());
+    }
+    Ok(derived)
+}
+
+/// The Ed25519 public key for a 32-byte seed (for keyring binding checks).
+pub fn ed25519_public_from_seed(seed: &[u8]) -> Result<[u8; ED25519_PUB_LEN]> {
+    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(seed.try_into().map_err(|_| {
+        CryptoError::Parameter("composite: Ed25519 seed must be 32 bytes".into())
+    })?);
+    Ok(EdSigningKey::from_bytes(&seed).verifying_key().to_bytes())
+}
+
+/// The SLH-DSA public key held inside a private key (for keyring binding
+/// checks). Fails unless the key is exactly [`SLHDSA_PRIV_LEN`] bytes.
+pub fn slhdsa_public_from_private(private: &[u8]) -> Result<Vec<u8>> {
+    if private.len() != SLHDSA_PRIV_LEN {
+        return Err(CryptoError::Parameter(format!(
+            "composite: {SLHDSA_ALGO} private key must be {SLHDSA_PRIV_LEN} bytes"
+        )));
+    }
+    Ok(slh_signing_key(private)?.as_ref().to_vec())
 }
 
 /// The public half of a three-key identity.
@@ -480,6 +517,20 @@ mod tests {
         let (_, ml2, _) = other.secret_parts();
         let mixed = TriSecretKey::from_parts(ed, ml2, slh).unwrap();
         assert_ne!(mixed.public().fingerprint(), key().public().fingerprint());
+    }
+
+    #[test]
+    fn slh_private_key_must_carry_its_own_root() {
+        let (ed, ml, slh) = key().secret_parts();
+        // Another key's PK.root spliced onto our seeds: the crate's TryFrom
+        // alone would accept it; we recompute the root and refuse.
+        let other = TriSecretKey::generate().unwrap();
+        let (_, _, other_slh) = other.secret_parts();
+        let mut spliced = slh.to_vec();
+        spliced[3 * SLHDSA_N..].copy_from_slice(&other_slh[3 * SLHDSA_N..]);
+        assert!(TriSecretKey::from_parts(ed, ml, &spliced).is_err());
+        assert!(slhdsa_public_from_private(&spliced).is_err());
+        assert_eq!(slhdsa_public_from_private(slh).unwrap(), key().public().slhdsa());
     }
 
     #[test]
