@@ -21,6 +21,7 @@
 //! This commit implements §5 (keybind); §6 (KeyBundle) builds on it.
 
 use crate::backend;
+use crate::composite_sig::{Profile, TriPublicKey, TriSecretKey};
 use crate::error::CryptoError;
 
 /// FIPS 204 native signature context for a **keybind** signature (§2.1). A
@@ -189,10 +190,16 @@ pub struct BoundKey {
 /// each `keys[i]` carried a valid keybind signature under the owner identity.
 #[derive(Clone, Debug)]
 pub struct VerifiedKeyBundle {
+    /// v1: the owner's raw ML-DSA public key. v2: the encoded composite
+    /// public key ([`TriPublicKey::encode`]); the parsed form is `owner_tri`.
     pub owner_pk: Vec<u8>,
     pub handle: String,
     pub created_at: u64,
     pub keys: Vec<BoundKey>,
+    /// `1` (ML-DSA owner) or `2` (composite owner).
+    pub version: u8,
+    /// The composite owner of a v2 bundle; `None` for v1.
+    pub owner_tri: Option<TriPublicKey>,
 }
 
 /// Serialize the bundle **body** — everything the self-signature covers: magic,
@@ -302,11 +309,18 @@ pub fn owner_fingerprint(bytes: &[u8]) -> BResult<[u8; 32]> {
     }
     off += 4;
     let version = read_u8(bytes, &mut off)?;
-    if version != BUNDLE_VERSION {
-        return Err(KeyBundleError::Wire(format!("unsupported version {version}")));
+    match version {
+        BUNDLE_VERSION => {
+            let owner_pk = read_lp(bytes, &mut off)?;
+            Ok(Sha3_256::digest(&owner_pk).into())
+        }
+        BUNDLE_VERSION_TRI => {
+            expect_id_suite(bytes, &mut off)?;
+            let owner = TriPublicKey::decode(&read_lp(bytes, &mut off)?)?;
+            Ok(owner.fingerprint())
+        }
+        other => Err(KeyBundleError::Wire(format!("unsupported version {other}"))),
     }
-    let owner_pk = read_lp(bytes, &mut off)?;
-    Ok(Sha3_256::digest(&owner_pk).into())
 }
 
 pub fn parse_and_verify(
@@ -375,7 +389,201 @@ pub fn parse_and_verify(
         }
     }
 
-    Ok(VerifiedKeyBundle { owner_pk, handle, created_at, keys })
+    Ok(VerifiedKeyBundle { owner_pk, handle, created_at, keys, version: BUNDLE_VERSION, owner_tri: None })
+}
+
+// -- NKKB v2: composite owner (PQ_DIVERSITY_DESIGN.md §4.3) ------------------
+//
+// body = "NKKB" ‖ u8(2) ‖ u8(id_suite) ‖ LP(TriPublicKey::encode())
+//        ‖ LP(handle) ‖ u64_be(created_at) ‖ u16_le(n)
+//        ‖ [ u8(key_usage) ‖ LP(target_pk) ‖ u64_be(created_at_i)
+//            ‖ u8(has_exp) ‖ [u64_be(exp_i)] ] * n
+// bundle = body ‖ LP(self_sig)
+//
+// self_sig is a composite signature, Offline profile (Ed25519 ‖ ML-DSA-87 ‖
+// SLH-DSA), usage `nkct-bundle-v1`, over the whole body. The pin is the
+// composite fingerprint, so a v1 bundle (pinned by SHA3-256 of an ML-DSA key)
+// can never satisfy a v2 pin: the two fingerprints are domain-separated.
+//
+// v2 has no per-key keybind signatures. In v1 every keybind is only ever
+// checked together with the self-signature, which already covers each entry
+// and the owner, so they authenticate nothing the self-signature does not.
+// With SLH-DSA in the profile each one would cost a 7.9 KB signature and,
+// on a Pi 4, about 1.2 s to make.
+
+/// KeyBundle version with a composite (three-key) owner.
+pub const BUNDLE_VERSION_TRI: u8 = 2;
+/// Identity suite of a v2 owner: Ed25519 + ML-DSA-87 + SLH-DSA-SHA2-128s
+/// under `composite_sig` v1. A new suite gets a new value; a parser rejects
+/// any value it does not know.
+pub const ID_SUITE_TRI_V1: u8 = 0x01;
+/// Usage label of the v2 self-signature (the composite message label already
+/// separates it from the v1 ML-DSA signature under the same ctx).
+const BUNDLE_USAGE: &[u8] = BUNDLE_CTX;
+
+fn expect_id_suite(buf: &[u8], off: &mut usize) -> BResult<()> {
+    match read_u8(buf, off)? {
+        ID_SUITE_TRI_V1 => Ok(()),
+        other => Err(KeyBundleError::Wire(format!("unknown identity suite {other:#04x}"))),
+    }
+}
+
+fn bundle_body_tri(owner: &TriPublicKey, handle: &str, created_at: u64, keys: &[BoundKey]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(BUNDLE_MAGIC);
+    b.push(BUNDLE_VERSION_TRI);
+    b.push(ID_SUITE_TRI_V1);
+    put_lp(&mut b, &owner.encode());
+    put_lp(&mut b, handle.as_bytes());
+    b.extend_from_slice(&created_at.to_be_bytes());
+    b.extend_from_slice(&(keys.len() as u16).to_le_bytes());
+    for k in keys {
+        b.push(k.key_usage);
+        put_lp(&mut b, &k.target_pk);
+        b.extend_from_slice(&k.created_at.to_be_bytes());
+        match k.expires_at {
+            Some(e) => {
+                b.push(1);
+                b.extend_from_slice(&e.to_be_bytes());
+            }
+            None => b.push(0),
+        }
+    }
+    b
+}
+
+/// Build a signed v2 KeyBundle owned by the composite identity `owner`.
+/// `keys` is `(usage, target_pk, created_at, expires_at)` as for
+/// [`build_signed`].
+pub fn build_signed_tri(
+    owner: &TriSecretKey,
+    handle: &str,
+    created_at: u64,
+    keys: &[(u8, Vec<u8>, u64, Option<u64>)],
+) -> BResult<Vec<u8>> {
+    if keys.len() > MAX_BUNDLE_KEYS {
+        return Err(KeyBundleError::Wire(format!(
+            "{} keys exceeds the {MAX_BUNDLE_KEYS} bound",
+            keys.len()
+        )));
+    }
+    if handle.len() > MAX_FIELD_LEN {
+        return Err(KeyBundleError::Wire("handle exceeds MAX_FIELD_LEN".into()));
+    }
+    let mut bound = Vec::with_capacity(keys.len());
+    for (usage, target_pk, k_created, k_exp) in keys {
+        if *usage != KEY_USAGE_ENC && *usage != KEY_USAGE_HYBRID {
+            return Err(KeyBundleError::BadUsage(*usage));
+        }
+        if target_pk.len() > MAX_FIELD_LEN {
+            return Err(KeyBundleError::Wire(format!(
+                "target_pk of {} bytes exceeds MAX_FIELD_LEN",
+                target_pk.len()
+            )));
+        }
+        bound.push(BoundKey {
+            key_usage: *usage,
+            target_pk: target_pk.clone(),
+            created_at: *k_created,
+            expires_at: *k_exp,
+            keybind_sig: Vec::new(),
+        });
+    }
+    let body = bundle_body_tri(owner.public(), handle, created_at, &bound);
+    let self_sig = owner.sign(Profile::Offline, BUNDLE_USAGE, &body)?;
+    let mut out = body;
+    put_lp(&mut out, &self_sig);
+    Ok(out)
+}
+
+/// Parse and verify a v2 KeyBundle against a pinned **composite**
+/// fingerprint ([`TriPublicKey::fingerprint`]). The owner must hash to the
+/// pin and the self-signature must pass all three components. As with v1,
+/// expiry is authenticated but not enforced here.
+pub fn parse_and_verify_tri(bytes: &[u8], pinned_owner_fp: &[u8; 32]) -> BResult<VerifiedKeyBundle> {
+    let mut off = 0usize;
+    if bytes.len() < 5 || &bytes[0..4] != BUNDLE_MAGIC {
+        return Err(KeyBundleError::Wire("bad magic (not an NKKB KeyBundle)".into()));
+    }
+    off += 4;
+    let version = read_u8(bytes, &mut off)?;
+    if version != BUNDLE_VERSION_TRI {
+        return Err(KeyBundleError::Wire(format!(
+            "expected a v{BUNDLE_VERSION_TRI} (composite-owner) bundle, got v{version}"
+        )));
+    }
+    expect_id_suite(bytes, &mut off)?;
+    let owner_pk = read_lp(bytes, &mut off)?;
+    let owner = TriPublicKey::decode(&owner_pk)?;
+    let handle = String::from_utf8(read_lp(bytes, &mut off)?)
+        .map_err(|_| KeyBundleError::Wire("handle is not valid UTF-8".into()))?;
+    let created_at = read_u64_be(bytes, &mut off)?;
+    let n = read_u16_le(bytes, &mut off)? as usize;
+    if n > MAX_BUNDLE_KEYS {
+        return Err(KeyBundleError::Wire(format!("{n} keys exceeds the {MAX_BUNDLE_KEYS} bound")));
+    }
+    let mut keys = Vec::with_capacity(n);
+    for _ in 0..n {
+        let key_usage = read_u8(bytes, &mut off)?;
+        if key_usage != KEY_USAGE_ENC && key_usage != KEY_USAGE_HYBRID {
+            return Err(KeyBundleError::BadUsage(key_usage));
+        }
+        let target_pk = read_lp(bytes, &mut off)?;
+        let k_created = read_u64_be(bytes, &mut off)?;
+        let expires_at = match read_u8(bytes, &mut off)? {
+            0 => None,
+            1 => Some(read_u64_be(bytes, &mut off)?),
+            other => return Err(KeyBundleError::Wire(format!("has_expiry must be 0/1, got {other}"))),
+        };
+        keys.push(BoundKey { key_usage, target_pk, created_at: k_created, expires_at, keybind_sig: Vec::new() });
+    }
+    let body_end = off;
+    let self_sig = read_lp(bytes, &mut off)?;
+    if off != bytes.len() {
+        return Err(KeyBundleError::Wire(format!("{} trailing byte(s) after the bundle", bytes.len() - off)));
+    }
+
+    if &owner.fingerprint() != pinned_owner_fp {
+        return Err(KeyBundleError::Wire("owner fingerprint does not match the pinned identity".into()));
+    }
+    // The verifier, not the bundle, picks the Offline profile.
+    owner
+        .verify(Profile::Offline, BUNDLE_USAGE, &bytes[..body_end], &self_sig)
+        .map_err(|_| KeyBundleError::Wire("bundle self-signature failed".into()))?;
+
+    Ok(VerifiedKeyBundle {
+        owner_pk,
+        handle,
+        created_at,
+        keys,
+        version: BUNDLE_VERSION_TRI,
+        owner_tri: Some(owner),
+    })
+}
+
+/// The version byte of a KeyBundle (after checking the magic), so a caller
+/// can tell which pin and verifier it needs before verifying.
+pub fn bundle_version(bytes: &[u8]) -> BResult<u8> {
+    if bytes.len() < 5 || &bytes[0..4] != BUNDLE_MAGIC {
+        return Err(KeyBundleError::Wire("bad magic (not an NKKB KeyBundle)".into()));
+    }
+    Ok(bytes[4])
+}
+
+/// Verify a bundle of either version against `pin`: v1 with ML-DSA
+/// `v1_dsa_algo`, v2 with the composite profile. Which one passes is decided
+/// by the pin: a v1 pin is SHA3-256 of an ML-DSA key and a v2 pin is a
+/// composite fingerprint, so neither version can stand in for the other.
+pub fn parse_and_verify_any(
+    bytes: &[u8],
+    v1_dsa_algo: &str,
+    pin: &[u8; 32],
+) -> BResult<VerifiedKeyBundle> {
+    match bundle_version(bytes)? {
+        BUNDLE_VERSION => parse_and_verify(bytes, v1_dsa_algo, pin),
+        BUNDLE_VERSION_TRI => parse_and_verify_tri(bytes, pin),
+        other => Err(KeyBundleError::Wire(format!("unsupported version {other}"))),
+    }
 }
 
 // Fixed-width readers — bounds-checked, never panic (§10(B)).
@@ -676,6 +884,122 @@ mod tests {
             // Must return without panicking. A forged bundle can never verify
             // against a fixed pin, so the result is always Err in practice.
             let _ = parse_and_verify(&bytes, DSA, &pin);
+        }
+    }
+
+    // -- v2 (composite owner) ------------------------------------------------
+
+    struct TriFixture {
+        sk: TriSecretKey,
+        bundle: Vec<u8>,
+    }
+
+    fn tri() -> &'static TriFixture {
+        static F: std::sync::OnceLock<TriFixture> = std::sync::OnceLock::new();
+        F.get_or_init(|| {
+            let sk = TriSecretKey::generate().unwrap();
+            let keys = vec![
+                (KEY_USAGE_ENC, vec![9u8; 1568], 1000u64, Some(2000u64)),
+                (KEY_USAGE_HYBRID, vec![4u8; 91], 1001u64, None),
+            ];
+            let bundle = build_signed_tri(&sk, "alice", 999, &keys).unwrap();
+            TriFixture { sk, bundle }
+        })
+    }
+
+    #[test]
+    fn v2_roundtrips_and_verifies() {
+        let f = tri();
+        let pin = f.sk.public().fingerprint();
+        assert_eq!(bundle_version(&f.bundle).unwrap(), BUNDLE_VERSION_TRI);
+        assert_eq!(owner_fingerprint(&f.bundle).unwrap(), pin);
+        let vb = parse_and_verify_tri(&f.bundle, &pin).unwrap();
+        assert_eq!(vb.version, BUNDLE_VERSION_TRI);
+        assert_eq!(vb.owner_tri.as_ref(), Some(f.sk.public()));
+        assert_eq!(vb.owner_pk, f.sk.public().encode());
+        assert_eq!(vb.handle, "alice");
+        assert_eq!(vb.created_at, 999);
+        assert_eq!(vb.keys.len(), 2);
+        assert_eq!(vb.keys[0].target_pk, vec![9u8; 1568]);
+        assert_eq!(vb.keys[0].expires_at, Some(2000));
+        assert_eq!(vb.keys[1].key_usage, KEY_USAGE_HYBRID);
+        // parse_and_verify_any routes by version.
+        assert!(parse_and_verify_any(&f.bundle, DSA, &pin).is_ok());
+    }
+
+    #[test]
+    fn v2_and_v1_pins_do_not_cross() {
+        let f = tri();
+        // A v1 parser refuses v2 outright.
+        assert!(parse_and_verify(&f.bundle, DSA, &f.sk.public().fingerprint()).is_err());
+        // The ML-DSA leg's own (v1-style) fingerprint is not a v2 pin.
+        let ml_fp: [u8; 32] = {
+            use sha3::{Digest, Sha3_256};
+            Sha3_256::digest(f.sk.public().mldsa()).into()
+        };
+        assert!(parse_and_verify_tri(&f.bundle, &ml_fp).is_err());
+        assert!(parse_and_verify_any(&f.bundle, DSA, &ml_fp).is_err());
+        // And a v1 bundle never verifies under the v2 parser.
+        let (sk, pk) = owner();
+        let (v1, v1_pin) = sample_bundle(&sk, &pk);
+        assert!(parse_and_verify_tri(&v1, &v1_pin).is_err());
+        assert!(parse_and_verify_any(&v1, DSA, &v1_pin).is_ok());
+    }
+
+    #[test]
+    fn v2_every_byte_is_covered() {
+        let f = tri();
+        let pin = f.sk.public().fingerprint();
+        let b = &f.bundle;
+        for i in (0..b.len()).step_by(211).chain([4, 5, b.len() - 1]) {
+            let mut t = b.clone();
+            t[i] ^= 0x01;
+            assert!(parse_and_verify_tri(&t, &pin).is_err(), "byte {i} not covered");
+        }
+        let mut trailing = b.clone();
+        trailing.push(0);
+        assert!(parse_and_verify_tri(&trailing, &pin).is_err());
+    }
+
+    #[test]
+    fn v2_requires_the_offline_profile() {
+        // Re-sign the same body with only Ed25519 ‖ ML-DSA: the verifier, not
+        // the bundle, demands SLH-DSA too.
+        let f = tri();
+        let pin = f.sk.public().fingerprint();
+        // The body is everything before the trailing LP(self_sig).
+        let sig_len = Profile::Offline.signature_len();
+        let body_end = f.bundle.len() - 4 - sig_len;
+        let body = &f.bundle[..body_end];
+        let mut online = body.to_vec();
+        put_lp(&mut online, &f.sk.sign(Profile::Online, BUNDLE_USAGE, body).unwrap());
+        assert!(parse_and_verify_tri(&online, &pin).is_err());
+        // A bundle signed by another composite key under our owner field fails.
+        let other = TriSecretKey::generate().unwrap();
+        let mut forged = body.to_vec();
+        put_lp(&mut forged, &other.sign(Profile::Offline, BUNDLE_USAGE, body).unwrap());
+        assert!(parse_and_verify_tri(&forged, &pin).is_err());
+    }
+
+    #[test]
+    fn v2_rejects_unknown_suite_and_usage() {
+        let f = tri();
+        let pin = f.sk.public().fingerprint();
+        let mut bad_suite = f.bundle.clone();
+        bad_suite[5] = 0x02;
+        let e = parse_and_verify_tri(&bad_suite, &pin).unwrap_err();
+        assert!(e.to_string().contains("identity suite"), "{e}");
+        assert!(owner_fingerprint(&bad_suite).is_err());
+        assert!(build_signed_tri(&f.sk, "a", 1, &[(0x09, vec![1], 1, None)]).is_err());
+    }
+
+    #[test]
+    fn v2_parser_fuzz_no_panic() {
+        let pin = tri().sk.public().fingerprint();
+        let b = &tri().bundle;
+        for n in (0..b.len()).step_by(7) {
+            let _ = parse_and_verify_tri(&b[..n], &pin);
+            let _ = owner_fingerprint(&b[..n]);
         }
     }
 }
