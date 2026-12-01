@@ -5,6 +5,7 @@
  */
 
 pub mod backend;
+pub mod composite_sig;
 pub mod config;
 pub mod error;
 pub mod key;
