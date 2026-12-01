@@ -1,5 +1,5 @@
 <!--
-  状態: 提案（未実装）。2026-11-27 起票。
+  状態: 提案（未実装）。2026-11-27 起票。2026-12-01 に §0.1 へ Anthropic の格子論文と CIRG 声明を反映。
   現行コードの記述は main bb122aa9 を精読して書いた（ファイル:行 はその時点のもの）。
   実装に着手する前に §8「未決定の論点」を確定し、§7 の計測を済ませること。
 -->
@@ -22,14 +22,31 @@ nkct の耐量子性は、今のところ **すべて格子（Module-LWE / Modul
 ### 0.1 きっかけ
 
 2026 年に格子暗号の破綻を主張する論文が2本出た。どちらも現時点では否定されている。
+その後、起票直後に **本物の結果が1つ出た**（3行目）。
 
-| 主張 | 内容 | 状態（2026-11-27） |
+| 主張 | 内容 | 状態（2026-12-01） |
 |---|---|---|
 | Luo, arXiv 2605.17412（2026-05） | CDPR の量子攻撃を拡張し ML-KEM-512/768/1024 を破る。論理量子ビット約 1,400 | 査読なし。攻撃対象が秘密鍵に依存しない等の致命的な誤りが指摘されている |
 | Simon, ePrint 2026/1591（2026-08） | DCP の量子多項式時間解法 → 近似 SVP / LWE | Lemma 3 に反例。Gupte–Ragavan–Zhandry（ePrint 2026/1693）が不可能性を示した。著者は撤回していない |
+| Anthropic, `anthropics/formal-math/lattices`（2026-11、論文4本） | **量子** quasi-polynomial 時間で、固定ランクの Module-LWE（2冪円分体、次数 n が大きい場合）を解く。計算量 n^poly(k)·log n | **Lean 4 で形式証明済み**。CIRG 声明（2026-11-30）が評価。ML-KEM / ML-DSA の実パラメータでは「galactic」で、最小パラメータでも 2^1000 量子演算を大きく超える |
 
-**したがって本書は緊急対応ではない。** 「格子が破られたら全部が同時に倒れる」という構造上の単一障害点を、
-標準化の進み具合に合わせて計画的に解消するためのものである。
+3行目の要点（CIRG 声明による）:
+
+- 加速は **次数 n を増やしたときに効く**。ML-KEM / ML-DSA は n = 256 に固定し、ランク k を増やして強度を上げるので、
+  今の形では実パラメータを脅かさない。
+- **古典攻撃は改善されていない**。**非構造格子**（FrodoKEM のような方式）への量子攻撃も改善されていない。
+- それでも CIRG は「近いうちに攻撃は改良されると見るのが妥当」と書き、次を勧めている。
+  - 各用途で使える **最高の強度レベルを選ぶ**
+  - **異なる数学的基盤を組み合わせたハイブリッド** にする
+  - 方式をすぐ差し替えられるようにする
+  - 多様な設計の追加標準化を急ぐ
+
+  これは本書の方針そのものである。
+- 声明は注で、OpenAI による ETH（指数時間仮説）の反証から、構造化格子への古典的な準指数時間攻撃が出ていることに触れている。
+  出典は示されておらず、**本書では未確認**。
+
+**したがって本書は今も緊急対応ではない**。ただし、構造化格子への量子攻撃は理論上の想定から現実の研究対象に変わった。
+「格子が破られたら全部が同時に倒れる」という構造上の単一障害点は、計画的に、ただし **起票時の想定より前倒しで** 解消する（§7）。
 
 ### 0.2 脅威の場合分け
 
@@ -38,7 +55,7 @@ nkct の耐量子性は、今のところ **すべて格子（Module-LWE / Modul
 | T0 | 現状（CRQC なし、格子への有効な攻撃なし） | 安全 | 安全 | 安全 |
 | T1 | CRQC が出現（Shor のみ） | **破綻** | 安全 | 安全 |
 | T2 | 古典計算機で格子が破れる | 安全 | **破綻** | 安全 |
-| T3 | 量子計算機で格子も破れる（今回の主張の型） | **破綻** | **破綻** | 安全 |
+| T3 | 量子計算機で格子も破れる（Luo / Simon の主張の型。Anthropic の結果はこの方向の漸近的な第一歩） | **破綻** | **破綻** | 安全 |
 
 現行構成は T0 / T1 / T2 の一部に耐える。**T3 では鍵交換も認証もすべて破れる。**
 T2 でも、鍵交換は ECDH が残るので秘匿は保たれるが、**認証は ML-DSA 単独なのでなりすましが成立する。**
@@ -239,7 +256,7 @@ okm  = HKDF-SHA3-256(ikm, salt, info = "<新ラベル>")
 
 ### 4.2 統一 ID と、頻度で分ける2つの署名プロファイル
 
-**ID は最初から、3系統の鍵の組にする**: 楕円曲線（Ed25519）、格子（ML-DSA-65）、ハッシュ（SLH-DSA）。
+**ID は最初から、3系統の鍵の組にする**: 楕円曲線（Ed25519）、格子（ML-DSA。Phase 1 で ML-DSA-87 に上げる、§8-7）、ハッシュ（SLH-DSA）。
 署名するときは、対象の発生頻度に応じて使う鍵の組を切り替える。
 
 - **指紋** は3つの公開鍵すべてを対象とし、ドメイン分離ラベルを入れる。
@@ -376,8 +393,15 @@ Pi 4 での接続時間の判断を待つ必要がなく、ID の移行も1回�
 |---|---|---|
 | 0 | §5 の前提改修。Pi 4（暗号拡張なし）と x86 で SLH-DSA-128s/f・192s/f、HQC-128/192、prekey 一括補充の 3重署名時間を計測する | いつでも |
 | 1 | B の一括実装: 3系統の統一 ID、P2P ハンドシェイクの2重 AND 化（新 ALPN）、オフラインの箇所（NKKB v2、pairing、prekey / NKB1、NKCS v3）の3重 AND 化、ID の移行手順 | Phase 0 の計測と、`slh-dsa` クレートの安定版（または openssl バックエンド限定で先行） |
-| 2 | A の P2P ハンドシェイクとファイル暗号化（strategy 4、HQC 併用） | **FIPS 207 の確定**、または格子の暗号解析に信頼できる進展が出たとき（その場合は確定を待たず、ドラフト準拠で入れて後で追従する） |
+| 2 | A の P2P ハンドシェイクとファイル暗号化（strategy 4、HQC 併用） | **FIPS 207 の確定**、または格子の暗号解析に信頼できる進展が出たとき（その場合は確定を待たず、ドラフト準拠で入れて後で追従する）。**後者は 2026-11 の Anthropic の結果（§0.1）で満たされたと判断する** |
 | 3 | A の MLS / PQFS / at-rest（新 suite、グループの作り直し） | Phase 2 の運用実績 |
+
+**2026-12-01 の調整**（§0.1 の Anthropic の結果と CIRG 声明を受けて）:
+
+- **Phase 2 を Phase 1 の完了を待たずに始める。** まず feature `experimental-hqc` の中で、ファイル暗号化（strategy 4）だけを
+  `hqc-kem` 0.1.0-rc.0 で実装する。FIPS 207 が確定したら、ワイヤ形式が変わることを前提にする（実験フラグなので互換は約束しない）。
+  P2P ハンドシェイクへ入れるのは、FIPS 207 のドラフトが出てからにする。
+- **強度の引き上げ（CIRG の「最高の強度レベルを選ぶ」）は、単独の既定値変更ではなく Phase 1 に含める**（§8-7）。
 
 ---
 
@@ -399,6 +423,22 @@ Pi 4 での接続時間の判断を待つ必要がなく、ID の移行も1回�
      実際にビルドされているのは **OpenSSL 3.6.3** と見られ、400.x の直接依存は機能していない可能性がある。別途確認する。
 6. **楕円曲線を残すか**: 残す。T1 / T3 では役に立たないが、T2 と ML-DSA の実装バグに対する保険であり、実装の成熟度も高い。
    §4.2 の2重・3重 AND で Ed25519 を ID に入れるのも、同じ理由による。
+7. **ML-KEM / ML-DSA の強度レベル**: CIRG 声明（§0.1）は、各用途で使える最高の強度レベルを勧めている。
+   - **既定値（ML-KEM-768 / ML-DSA-65）を書き換えるだけでは移行できない。** 理由は3つある。
+     - 鍵の読み込み（`utils::unwrap_pqc_priv_from_pkcs8` / `unwrap_pqc_pub_from_spki`）が、`--kem-algo` / `--dsa-algo` と
+       鍵の OID の一致を検査している。既定を変えると、手元の ML-DSA-65 鍵での署名や P2P 接続が「OID mismatch」で失敗する。
+     - P2P ハンドシェイクにはパラメータの交渉がない（§1.1）。フィールド長の検査が `config.pqc_*_algo` から決まるので、
+       旧版のピアとはつながらなくなる。
+     - pairing（`PAIRING_IDENTITY_DSA`）と KeyBundle は ML-DSA-65 に固定されている。
+   - **推奨**: Phase 1 の新しい ID で、ML-DSA の部分を **ML-DSA-87** にする。新しい ID はどのみち鍵の作り直し、
+     新 ALPN、NKKB v2 / NKCS v3 を伴うので、強度を上げても移行の手間は増えない。
+     新形式にはパラメータの ID を載せ（§5-4）、検証側は鍵の OID から方式を決める。
+     ML-DSA-87 は署名 4,627 B、公開鍵 2,592 B なので、ハンドシェイクの上限（§5-3）はこの値から導く。
+   - **ML-KEM** は、ファイル暗号化の鍵生成の既定を **ML-KEM-1024** にする。これは「方式は鍵の OID から決める」改修
+     （`--kem-algo` を鍵生成だけの指定にする）と同じ PR で入れる。P2P のエフェメラル ML-KEM は、
+     新 ALPN のハンドシェイクで 1024 にする。
+   - MLS の suite（X-Wing = X25519 + ML-KEM-768）と at-rest は、Phase 3 で suite を作り直すときに合わせて上げる。
+   - SLH-DSA-128s はそのままでよい。今回の攻撃はハッシュベースには関係せず、Grover を見込んでもカテゴリ 1 の余裕がある。
 
 ## 9. やらないこと
 
@@ -414,6 +454,8 @@ Pi 4 での接続時間の判断を待つ必要がなく、ID の移行も1回�
 - [Paper Claims ML-KEM Broken by Quantum Attack（postquantum.com）](https://postquantum.com/security-pqc/luo-ml-kem-quantum-attack-analysis/)
 - [Simon Claims Polynomial-Time DCP Quantum Algorithm（postquantum.com）](https://postquantum.com/security-pqc/simon-quantum-algorithm-lattice-pqc/)
 - [Understanding lattice risks（cr.yp.to, 2026-06-30）](https://blog.cr.yp.to/20260630-risk.html)
+- [Initial Assessment of Anthropic's Findings on Lattice Cryptography（CIRG, 2026-11-30）](https://cirg.org/statements/1/)
+- [Four papers on lattices: a Lean 4 formalization（anthropics/formal-math）](https://github.com/anthropics/formal-math/tree/main/lattices)
 - [HQC: standard, dates, parameters（pqaudit.org）](https://pqaudit.org/algorithms/hqc/)
 - 関連する既存設計: [KEY_EXCHANGE_DESIGN.md](./KEY_EXCHANGE_DESIGN.md)（ML-DSA 単一アンカー）、
   [PQFS_DESIGN.md](./PQFS_DESIGN.md)、[TRUST_BOOTSTRAP_DESIGN.md](./TRUST_BOOTSTRAP_DESIGN.md)
