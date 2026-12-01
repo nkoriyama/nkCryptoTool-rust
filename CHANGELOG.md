@@ -7,6 +7,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **`curve25519-dalek` を 5.1.0 に上げ、`x25519-dalek` を 2 → 3 にした**（RUSTSEC-2026-0620）。
+  5.0.0 の AVX-512 バックエンドには、攻撃者が選んだ点のスカラー倍を誤って計算するバグがあった。
+  この repo は手元の Linux ビルドで `target-cpu=native` を使うため、AVX-512 IFMA を持つ CPU（Zen 4/5 など）で
+  ビルドすると、このバックエンドが選ばれていた。影響は Ed25519（iroh のノード鍵、MLS の署名）で、
+  advisory によると最悪の場合は正しい署名が不正と判定される。配布バイナリは x86-64-v2/v3 に固定しているので対象外。
+  `x25519-dalek` 2 が引いていた 4.1.3 は nightly でしか影響しないが、これで lock から消えた。
+
 ### Added
 
 - **[リリース規約と手順](./docs/guides/RELEASING.md)**: バージョン番号がこの repo で
