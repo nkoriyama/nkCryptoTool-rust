@@ -18,6 +18,14 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **3 鍵の複合 ID を keyring で作れるようにした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 2 段目）。
+  `--keyring-cmd gen-my-key --key-algo tri-id` で Ed25519・ML-DSA-87・SLH-DSA-SHA2-128s の鍵を生成し、
+  1 回のトランザクションで keyring に入れる。鍵ファイルは書き出さない。`list-my-keys` は 3 行の下に複合 ID の
+  fingerprint を出し、`remove-my-key --key-algo tri-id` は 3 行をまとめて消す。
+  `import-my-key` は Ed25519（RFC 8410）と SLH-DSA の暗号化 PKCS#8 を種別判定できるようになった。
+  SLH-DSA の秘密鍵は、読み込みのたびに seed から公開鍵の root を計算し直して照合する
+  （依存 crate は保存された root を写すだけで、差し替えられた root を見逃していた）。
+  この ID はまだ署名やハンドシェイクでは使わない（後続の段で使う）。
 - **[リリース規約と手順](./docs/guides/RELEASING.md)**: バージョン番号がこの repo で
   何を意味するか（互換性の契約は crate の版ではなく ALPN の版が担う）、いつ出すか、
   rc をいつ使うか、リリースの手順、失敗したときの戻し方、そして 2.2.0 の失敗から来る

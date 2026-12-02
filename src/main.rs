@@ -2000,7 +2000,7 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
             let algo = args.key_algo.as_deref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "gen-my-key requires --key-algo \
-                     <ML-KEM-512|ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|P-256>"
+                     <ML-KEM-512|ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|P-256|tri-id>"
                 )
             })?;
             let pass = nkct::utils::get_and_verify_passphrase(
@@ -2012,6 +2012,32 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
                      encrypted private keys)"
                 )
             })?;
+            if algo == nkct::keyring::TRI_ID_ALGO {
+                // The composite identity: Ed25519 + ML-DSA-87 + SLH-DSA under
+                // one handle, stored as three rows in one transaction.
+                if args.key_role.is_some() {
+                    anyhow::bail!("--key-role does not apply to --key-algo tri-id");
+                }
+                let handle = args.keybundle_handle.as_deref().unwrap_or("me");
+                let sk = nkct::composite_sig::TriSecretKey::generate()?;
+                let recs = nkct::keyring::tri_identity_records(&sk, &pass, now)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let outcome = store
+                    .put_tri_identity(handle, &recs)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!(
+                    "{} composite identity {handle} (Ed25519 + {} + {}) in keyring {} — no key file written",
+                    match outcome {
+                        nkct::keyring::AddOutcome::Added => "Generated",
+                        nkct::keyring::AddOutcome::Updated => "Regenerated",
+                    },
+                    nkct::composite_sig::MLDSA_ALGO,
+                    nkct::composite_sig::SLHDSA_ALGO,
+                    db.display()
+                );
+                println!("  fingerprint {}", hex::encode(sk.public().fingerprint()));
+                return Ok(());
+            }
             let enc_der = match algo {
                 "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024" => {
                     let (raw_priv, _, _) = nkct::backend::pqc_keygen_kem(algo)?;
@@ -2033,7 +2059,7 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
                 }
                 other => anyhow::bail!(
                     "unsupported --key-algo {other:?}; expected \
-                     ML-KEM-512|ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|P-256"
+                     ML-KEM-512|ML-KEM-768|ML-KEM-1024|ML-DSA-44|ML-DSA-65|ML-DSA-87|P-256|tri-id"
                 ),
             };
             let pem = nkct::utils::wrap_to_pem(&enc_der, "ENCRYPTED PRIVATE KEY");
@@ -2149,17 +2175,46 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
             if ids.is_empty() {
                 println!("(no own keys in keyring {})", db.display());
             } else {
-                println!("{:<12} {:<6} {:<12} Fingerprint", "Handle", "Role", "Algorithm");
-                println!("{}", "-".repeat(96));
+                println!("{:<12} {:<12} {:<17} Fingerprint", "Handle", "Role", "Algorithm");
+                println!("{}", "-".repeat(108));
+                let mut handles: Vec<String> = Vec::new();
                 for (h, r, a, rec) in ids {
-                    println!("{h:<12} {r:<6} {a:<12} {}", hex::encode(rec.fingerprint));
+                    println!("{h:<12} {r:<12} {a:<17} {}", hex::encode(rec.fingerprint));
+                    if r == nkct::keyring::ROLE_SIGN_ED25519 {
+                        handles.push(h);
+                    }
+                }
+                // A composite identity is identified by its own fingerprint
+                // over all three public keys, not by any one row's.
+                for h in handles {
+                    match store.get_tri_public(&h) {
+                        Ok(Some(pk)) => println!(
+                            "composite identity {h}: {}",
+                            hex::encode(pk.fingerprint())
+                        ),
+                        Ok(None) => {}
+                        Err(e) => println!("composite identity {h}: incomplete ({e})"),
+                    }
                 }
             }
         }
         "remove-my-key" => {
             let handle = args.keybundle_handle.as_deref().unwrap_or("me");
+            if args.key_algo.as_deref() == Some(nkct::keyring::TRI_ID_ALGO) {
+                let n = store
+                    .remove_tri_identity(handle)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!(
+                    "Removed {n} of 3 composite identity keys of {handle} from keyring {}",
+                    db.display()
+                );
+                return Ok(());
+            }
             let role = args.key_role.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("remove-my-key requires --key-role enc|sign")
+                anyhow::anyhow!(
+                    "remove-my-key requires --key-role enc|sign|sign-ed25519|sign-slh \
+                     (or --key-algo tri-id for a whole composite identity)"
+                )
             })?;
             let algo = args.key_algo.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("remove-my-key requires --key-algo (see list-my-keys)")

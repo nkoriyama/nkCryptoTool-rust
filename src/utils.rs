@@ -686,6 +686,10 @@ fn get_pqc_oid(algo: &str) -> Result<Vec<u8>> {
         "ML-DSA-44" => vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11],
         "ML-DSA-65" => vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12],
         "ML-DSA-87" => vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13],
+        // id-Ed25519 (RFC 8410) and id-slh-dsa-sha2-128s (NIST CSOR): the
+        // classical and hash-based legs of the composite identity.
+        "Ed25519" => vec![0x2B, 0x65, 0x70],
+        "SLH-DSA-SHA2-128s" => vec![0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x14],
         _ => {
             return Err(CryptoError::Parameter(format!(
                 "Unsupported PQC algorithm for OID: {}",
@@ -709,7 +713,14 @@ pub fn wrap_pqc_priv_to_pkcs8(
     let mut pkcs8 = SecureBuffer::with_capacity(raw_priv.len() + 64)?;
     pkcs8.extend_from_slice(&[0x02, 0x01, 0x00]); // version 0
     pkcs8.extend_from_slice(&alg_id);
-    pkcs8.extend_from_slice(&encode_der_octet_string_zeroizing(raw_priv));
+    if algo == "Ed25519" {
+        // RFC 8410 §7: privateKey is an OCTET STRING holding CurvePrivateKey,
+        // itself an OCTET STRING of the 32-byte seed.
+        let inner = encode_der_octet_string_zeroizing(raw_priv);
+        pkcs8.extend_from_slice(&encode_der_octet_string_zeroizing(&inner));
+    } else {
+        pkcs8.extend_from_slice(&encode_der_octet_string_zeroizing(raw_priv));
+    }
 
     Ok(wrap_der_sequence_zeroizing(&pkcs8))
 }
@@ -848,6 +859,17 @@ pub fn unwrap_pqc_priv_from_pkcs8(der: &[u8], algo: &str) -> Result<Zeroizing<Ve
     // F-57 Fix: OpenSSL uses a SEQUENCE { seed, expandedKey } inside the privateKey OCTET STRING.
     // We need to extract the expanded key.
     let priv_key_bytes = pki.private_key;
+
+    // RFC 8410: an Ed25519 privateKey wraps CurvePrivateKey, an OCTET STRING
+    // of the 32-byte seed. Return the seed; nothing else is accepted.
+    if pki.algorithm.oid.to_string() == OID_ED25519 {
+        return match priv_key_bytes {
+            [0x04, 0x20, seed @ ..] if seed.len() == 32 => Ok(Zeroizing::new(seed.to_vec())),
+            _ => Err(CryptoError::Parameter(
+                "Invalid Ed25519 PKCS#8: CurvePrivateKey must be a 32-byte OCTET STRING".into(),
+            )),
+        };
+    }
     
     // If it's a SEQUENCE, it might be the "both" format
     if !priv_key_bytes.is_empty() && priv_key_bytes[0] == 0x30 {
@@ -914,6 +936,11 @@ fn read_asn1_len_safe(der: &[u8], pos: usize) -> std::result::Result<(usize, usi
     Ok((res, pos + 1 + n))
 }
 
+/// id-Ed25519 (RFC 8410).
+pub const OID_ED25519: &str = "1.3.101.112";
+/// id-slh-dsa-sha2-128s (NIST CSOR, FIPS 205).
+pub const OID_SLH_DSA_SHA2_128S: &str = "2.16.840.1.101.3.4.3.20";
+
 fn get_pqc_oid_str(algo: &str) -> Result<&'static str> {
     match algo {
         "ML-KEM-512" => Ok("2.16.840.1.101.3.4.4.1"),
@@ -922,6 +949,8 @@ fn get_pqc_oid_str(algo: &str) -> Result<&'static str> {
         "ML-DSA-44" => Ok("2.16.840.1.101.3.4.3.17"),
         "ML-DSA-65" => Ok("2.16.840.1.101.3.4.3.18"),
         "ML-DSA-87" => Ok("2.16.840.1.101.3.4.3.19"),
+        "Ed25519" => Ok(OID_ED25519),
+        "SLH-DSA-SHA2-128s" => Ok(OID_SLH_DSA_SHA2_128S),
         _ => Err(CryptoError::Parameter(format!(
             "Unsupported PQC algorithm for OID: {}",
             algo
