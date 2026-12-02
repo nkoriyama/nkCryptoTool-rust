@@ -78,6 +78,18 @@ struct Args {
     #[arg(long)]
     keybundle_output: Option<String>,
 
+    /// KeyBundle format for `--gen-keybundle`. `1` (default) is owned by the
+    /// ML-DSA-65 identity; `2` is owned by the keyring's composite identity
+    /// (`gen-my-key --key-algo tri-id`) and pins a different fingerprint, so
+    /// senders who pinned a v1 bundle need a migration statement or a new pin.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    keybundle_version: u8,
+
+    /// Identity migration statement (NKMI): written by `--keyring-cmd
+    /// migrate-id`, read by `--keyring-cmd accept-migration`.
+    #[arg(long)]
+    migration_statement: Option<String>,
+
     #[arg(long, alias = "my-enc-key")]
     user_privkey: Option<String>,
 
@@ -503,9 +515,9 @@ struct Args {
     // handle; populated by pairing and by `--keyring-cmd add/import`).
     // -------------------------------------------------------------
     /// Keyring subcommand: `add`, `list`, `remove`, `import`, `authorize`,
-    /// `revoke`, `gen-my-key`, `import-my-key`, `list-my-keys`, or
-    /// `remove-my-key`.
-    #[arg(long, help = "Keyring subcommand (add|list|remove|import|authorize|revoke|gen-my-key|import-my-key|list-my-keys|remove-my-key)")]
+    /// `revoke`, `gen-my-key`, `import-my-key`, `list-my-keys`,
+    /// `remove-my-key`, `migrate-id`, or `accept-migration`.
+    #[arg(long, help = "Keyring subcommand (add|list|remove|import|authorize|revoke|gen-my-key|import-my-key|list-my-keys|remove-my-key|migrate-id|accept-migration)")]
     keyring_cmd: Option<String>,
 
     /// Comma-separated transports to grant a peer. One or more of `shell`,
@@ -702,6 +714,13 @@ async fn async_main() -> anyhow::Result<()> {
                 "--mls-gui requires the `gui-mls` cargo feature; rebuild with `--features gui-mls`"
             );
         }
+    }
+
+    if args.keybundle_version != 1 && !args.gen_keybundle {
+        anyhow::bail!(
+            "--keybundle-version applies to --gen-keybundle only (pairing and --copy-bundle \
+             still send v1 bundles)"
+        );
     }
 
     if args.keyring_cmd.is_some() {
@@ -933,11 +952,12 @@ async fn async_main() -> anyhow::Result<()> {
             None
         };
         if let Some((bytes, pin)) = resolved {
-            // The KeyBundle identity is definitionally the ML-DSA-65 single anchor
-            // (see KEYBUNDLE_IDENTITY_DSA), not the sender-controlled --dsa-algo:
-            // the verifier dictates the algorithm so a bundle can never downgrade
-            // it, and this matches load_raw_dsa_priv's fixed ML-DSA-65 loader.
-            let vb = nkct::keybundle::parse_and_verify(&bytes, KEYBUNDLE_IDENTITY_DSA, &pin)
+            // A v1 bundle's identity is definitionally the ML-DSA-65 single
+            // anchor (see KEYBUNDLE_IDENTITY_DSA), not the sender-controlled
+            // --dsa-algo: the verifier dictates the algorithm so a bundle can
+            // never downgrade it. A v2 bundle is checked under the composite
+            // Offline profile; the pin decides which version can pass.
+            let vb = nkct::keybundle::parse_and_verify_any(&bytes, KEYBUNDLE_IDENTITY_DSA, &pin)
                 .map_err(|e| anyhow::anyhow!("recipient keybundle rejected: {e}"))?;
             let (enc, hybrid) = select_bundle_keys_for_mode(&vb, config.mode)?;
             config.recipient_enc_key_bytes = enc;
@@ -1709,8 +1729,7 @@ fn keyring_bundle_keys(
     kem_algo: &str,
     passphrase: Option<Zeroizing<String>>,
 ) -> anyhow::Result<KeyringBundleKeys> {
-    use nkct::keybundle::{KEY_USAGE_ENC, KEY_USAGE_HYBRID};
-    use nkct::keyring::{self, KeyringStore};
+    use nkct::keyring::KeyringStore;
 
     let db = keyring_db_path(keyring_db, Some(key_dir));
     let store =
@@ -1728,103 +1747,184 @@ fn keyring_bundle_keys(
         "me"
     };
 
-    let need = |role: &'static str, algo: &str| -> anyhow::Result<keyring::MyIdentityRecord> {
-        match store
-            .get_my_identity(identity, role, algo)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-        {
-            Some(rec) => Ok(rec),
-            None => {
-                let have: Vec<String> = store
-                    .list_my_identities()
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
-                    .into_iter()
-                    .filter(|(h, ro, _, _)| h == identity && ro == role)
-                    .map(|(_, _, al, _)| al)
-                    .collect();
-                anyhow::bail!(
-                    "keyring {} has no key in slot {identity}:{role}:{algo}{} — import it once \
-                     with:\n  nkct --keyring-cmd import-my-key --user-privkey <keyfile>{}\n\
-                     (or pass explicit key files via --signing-privkey)",
-                    db.display(),
-                    if have.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" (available {role} keys: {})", have.join(", "))
-                    },
-                    if identity == "me" {
-                        String::new()
-                    } else {
-                        format!(" --keybundle-handle {identity}")
-                    }
-                )
-            }
-        }
-    };
-
-    let sign_rec = need("sign", KEYBUNDLE_IDENTITY_DSA)?;
-    let mut enc_slots: Vec<(u8, String)> = Vec::new();
-    match mode {
-        CryptoMode::PQC => enc_slots.push((KEY_USAGE_ENC, kem_algo.to_string())),
-        CryptoMode::ECC => enc_slots.push((KEY_USAGE_HYBRID, "P-256".to_string())),
-        CryptoMode::Hybrid => {
-            enc_slots.push((KEY_USAGE_ENC, kem_algo.to_string()));
-            enc_slots.push((KEY_USAGE_HYBRID, "P-256".to_string()));
-        }
-    }
+    let sign_rec = need_my_identity(&store, &db, identity, "sign", KEYBUNDLE_IDENTITY_DSA)?;
     // Resolve every record before prompting, so a missing slot errors cheaply.
-    let enc_slots: Vec<(u8, String, keyring::MyIdentityRecord)> = enc_slots
-        .into_iter()
-        .map(|(usage, algo)| Ok((usage, algo.clone(), need("enc", &algo)?)))
-        .collect::<anyhow::Result<_>>()?;
+    let enc_slots = enc_slot_records(&store, &db, identity, mode, kem_algo)?;
 
     // Reuse a passphrase that already unlocked this identity this run (e.g.
     // the P2P auto-match in copy-bundle) instead of prompting twice.
     let pass = match passphrase {
         Some(p) => p,
-        None => {
-            eprintln!("Keyring passphrase for {identity:?}:");
-            nkct::utils::get_masked_passphrase()
-                .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?
-        }
+        None => prompt_keyring_passphrase(identity)?,
     };
 
-    // Owner identity: unlock (binding check), then derive the raw signing key
-    // from the just-verified encrypted PEM — the in-memory twin of
-    // `load_raw_dsa_priv`.
-    let pem = keyring::unlock_and_verify_identity(&sign_rec, KEYBUNDLE_IDENTITY_DSA, &pass)
-        .map_err(|e| anyhow::anyhow!("{identity}:sign:{KEYBUNDLE_IDENTITY_DSA}: {e}"))?;
-    let der = nkct::utils::unwrap_from_pem(&pem, "PRIVATE KEY")?;
-    let plain = Zeroizing::new(nkct::utils::extract_raw_private_key(
-        &der,
-        Some(pass.as_str()),
-    )?);
-    let owner_sk =
-        nkct::utils::unwrap_pqc_priv_from_pkcs8(&plain, KEYBUNDLE_IDENTITY_DSA)?;
-    let owner_pk =
-        nkct::utils::unwrap_pqc_pub_from_spki(&sign_rec.public_key_der, "any")?;
-    eprintln!(
-        "[nkct] keyring: unlocked {identity}:sign:{KEYBUNDLE_IDENTITY_DSA} ({}…)",
-        hex::encode(&sign_rec.fingerprint[..8])
-    );
+    let (owner_sk, owner_pk) = unlock_raw_dsa_identity(&sign_rec, identity, &pass)?;
+    let enc_keys = unlock_enc_keys(&enc_slots, identity, &pass)?;
+    Ok(KeyringBundleKeys {
+        owner_sk,
+        owner_pk,
+        enc_keys,
+    })
+}
 
-    let mut enc_keys = Vec::with_capacity(enc_slots.len());
-    for (usage, algo, rec) in &enc_slots {
-        keyring::unlock_and_verify_identity(rec, algo, &pass)
+/// The composite-identity twin of [`keyring_bundle_keys`], for
+/// `--gen-keybundle --keybundle-version 2`: the bundle label is the identity
+/// when it holds a composite identity, else `"me"`. The owner and every
+/// encryption slot are unlocked and binding-checked under one passphrase.
+fn keyring_bundle_keys_tri(
+    keyring_db: Option<&str>,
+    key_dir: &str,
+    label: &str,
+    mode: CryptoMode,
+    kem_algo: &str,
+) -> anyhow::Result<(nkct::composite_sig::TriSecretKey, Vec<BundleEncKey>)> {
+    use nkct::keyring::{KeyringStore, TRI_ID_ALGO};
+
+    let db = keyring_db_path(keyring_db, Some(key_dir));
+    let store =
+        KeyringStore::open(&db).map_err(|e| anyhow::anyhow!("open keyring {db:?}: {e}"))?;
+    let has_tri = |h: &str| -> anyhow::Result<bool> {
+        Ok(store.get_tri_public(h).map_err(|e| anyhow::anyhow!("{e}"))?.is_some())
+    };
+    let identity = if has_tri(label)? {
+        label
+    } else if has_tri("me")? {
+        "me"
+    } else {
+        anyhow::bail!(
+            "keyring {} has no composite identity under {label:?} or \"me\" — create one with:\n  \
+             nkct --keyring-cmd gen-my-key --key-algo {TRI_ID_ALGO} --keybundle-handle {label}",
+            db.display()
+        );
+    };
+    let enc_slots = enc_slot_records(&store, &db, identity, mode, kem_algo)?;
+    let pass = prompt_keyring_passphrase(identity)?;
+    let owner = store
+        .unlock_tri_identity(identity, &pass)
+        .map_err(|e| anyhow::anyhow!("{identity}:{TRI_ID_ALGO}: {e}"))?;
+    eprintln!(
+        "[nkct] keyring: unlocked {identity}:{TRI_ID_ALGO} ({}…)",
+        hex::encode(&owner.public().fingerprint()[..8])
+    );
+    let enc_keys = unlock_enc_keys(&enc_slots, identity, &pass)?;
+    Ok((owner, enc_keys))
+}
+
+fn prompt_keyring_passphrase(identity: &str) -> anyhow::Result<Zeroizing<String>> {
+    eprintln!("Keyring passphrase for {identity:?}:");
+    nkct::utils::get_masked_passphrase().map_err(|e| anyhow::anyhow!("read passphrase: {e}"))
+}
+
+/// The my-identities record in slot `identity:role:algo`, or an error that
+/// says how to put a key there.
+fn need_my_identity(
+    store: &nkct::keyring::KeyringStore,
+    db: &std::path::Path,
+    identity: &str,
+    role: &str,
+    algo: &str,
+) -> anyhow::Result<nkct::keyring::MyIdentityRecord> {
+    if let Some(rec) = store
+        .get_my_identity(identity, role, algo)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+    {
+        return Ok(rec);
+    }
+    let have: Vec<String> = store
+        .list_my_identities()
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .into_iter()
+        .filter(|(h, ro, _, _)| h == identity && ro == role)
+        .map(|(_, _, al, _)| al)
+        .collect();
+    anyhow::bail!(
+        "keyring {} has no key in slot {identity}:{role}:{algo}{} — import it once \
+         with:\n  nkct --keyring-cmd import-my-key --user-privkey <keyfile>{}\n\
+         (or pass explicit key files via --signing-privkey)",
+        db.display(),
+        if have.is_empty() {
+            String::new()
+        } else {
+            format!(" (available {role} keys: {})", have.join(", "))
+        },
+        if identity == "me" {
+            String::new()
+        } else {
+            format!(" --keybundle-handle {identity}")
+        }
+    )
+}
+
+/// The encryption slots `mode` binds into a bundle, with their records.
+fn enc_slot_records(
+    store: &nkct::keyring::KeyringStore,
+    db: &std::path::Path,
+    identity: &str,
+    mode: CryptoMode,
+    kem_algo: &str,
+) -> anyhow::Result<Vec<(u8, String, nkct::keyring::MyIdentityRecord)>> {
+    use nkct::keybundle::{KEY_USAGE_ENC, KEY_USAGE_HYBRID};
+    let slots: Vec<(u8, String)> = match mode {
+        CryptoMode::PQC => vec![(KEY_USAGE_ENC, kem_algo.to_string())],
+        CryptoMode::ECC => vec![(KEY_USAGE_HYBRID, "P-256".to_string())],
+        CryptoMode::Hybrid => vec![
+            (KEY_USAGE_ENC, kem_algo.to_string()),
+            (KEY_USAGE_HYBRID, "P-256".to_string()),
+        ],
+    };
+    slots
+        .into_iter()
+        .map(|(usage, algo)| {
+            let rec = need_my_identity(store, db, identity, "enc", &algo)?;
+            Ok((usage, algo, rec))
+        })
+        .collect()
+}
+
+/// `(usage, key bytes)` of one key a bundle binds.
+type BundleEncKey = (u8, Vec<u8>);
+
+/// Unlock each encryption slot (binding check) and return the public key
+/// a bundle binds: the raw ML-KEM ek for ENC, the P-256 SPKI DER for HYBRID.
+fn unlock_enc_keys(
+    slots: &[(u8, String, nkct::keyring::MyIdentityRecord)],
+    identity: &str,
+    pass: &str,
+) -> anyhow::Result<Vec<BundleEncKey>> {
+    use nkct::keybundle::KEY_USAGE_ENC;
+    let mut out = Vec::with_capacity(slots.len());
+    for (usage, algo, rec) in slots {
+        nkct::keyring::unlock_and_verify_identity(rec, algo, pass)
             .map_err(|e| anyhow::anyhow!("{identity}:enc:{algo}: {e}"))?;
         let key = if *usage == KEY_USAGE_ENC {
             nkct::utils::unwrap_pqc_pub_from_spki(&rec.public_key_der, algo)?
         } else {
             rec.public_key_der.clone()
         };
-        enc_keys.push((*usage, key));
+        out.push((*usage, key));
     }
+    Ok(out)
+}
 
-    Ok(KeyringBundleKeys {
-        owner_sk,
-        owner_pk,
-        enc_keys,
-    })
+/// Unlock the ML-DSA-65 identity in `sign_rec` (binding check), then derive
+/// the raw signing key from the just-verified encrypted PEM — the in-memory
+/// twin of `load_raw_dsa_priv`. Returns `(raw sk, raw pk)`.
+fn unlock_raw_dsa_identity(
+    sign_rec: &nkct::keyring::MyIdentityRecord,
+    identity: &str,
+    pass: &str,
+) -> anyhow::Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
+    let pem = nkct::keyring::unlock_and_verify_identity(sign_rec, KEYBUNDLE_IDENTITY_DSA, pass)
+        .map_err(|e| anyhow::anyhow!("{identity}:sign:{KEYBUNDLE_IDENTITY_DSA}: {e}"))?;
+    let der = nkct::utils::unwrap_from_pem(&pem, "PRIVATE KEY")?;
+    let plain = Zeroizing::new(nkct::utils::extract_raw_private_key(&der, Some(pass))?);
+    let sk = nkct::utils::unwrap_pqc_priv_from_pkcs8(&plain, KEYBUNDLE_IDENTITY_DSA)?;
+    let pk = nkct::utils::unwrap_pqc_pub_from_spki(&sign_rec.public_key_der, "any")?;
+    eprintln!(
+        "[nkct] keyring: unlocked {identity}:sign:{KEYBUNDLE_IDENTITY_DSA} ({}…)",
+        hex::encode(&sign_rec.fingerprint[..8])
+    );
+    Ok((sk, pk))
 }
 
 fn keyring_db_path(keyring_db: Option<&str>, key_dir: Option<&str>) -> std::path::PathBuf {
@@ -1900,7 +2000,7 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
             let pin = parse_fingerprint_hex(fp_hex)?;
             let bytes = std::fs::read(bundle_path)
                 .map_err(|e| anyhow::anyhow!("read keybundle {bundle_path}: {e}"))?;
-            let vb = nkct::keybundle::parse_and_verify(&bytes, KEYBUNDLE_IDENTITY_DSA, &pin)
+            let vb = nkct::keybundle::parse_and_verify_any(&bytes, KEYBUNDLE_IDENTITY_DSA, &pin)
                 .map_err(|e| anyhow::anyhow!("keybundle rejected: {e}"))?;
             let handle = args.keybundle_handle.clone().unwrap_or_else(|| vb.handle.clone());
             store.add(&handle, &pin, &bytes, now).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1948,7 +2048,7 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
                             .map_err(|e| anyhow::anyhow!("read {p:?}: {e}"))?;
                         let fp = nkct::keybundle::owner_fingerprint(&bytes)
                             .map_err(|e| anyhow::anyhow!("{p:?}: {e}"))?;
-                        let vb = nkct::keybundle::parse_and_verify(
+                        let vb = nkct::keybundle::parse_and_verify_any(
                             &bytes,
                             KEYBUNDLE_IDENTITY_DSA,
                             &fp,
@@ -1990,6 +2090,96 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
             } else {
                 println!("{} was not authorized", hex::encode(fp));
             }
+        }
+        "migrate-id" => {
+            // Owner side: the v1 ML-DSA-65 identity vouches for the composite
+            // identity of the same handle, and the composite identity
+            // countersigns. Contacts who pinned the v1 bundle verify this
+            // against that pin to move it (accept-migration).
+            use sha3::{Digest, Sha3_256};
+            use nkct::keyring::TRI_ID_ALGO;
+            let identity = args.keybundle_handle.as_deref().unwrap_or("me");
+            let out = args.migration_statement.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("keyring migrate-id requires --migration-statement <output file>")
+            })?;
+            let sign_rec =
+                need_my_identity(&store, &db, identity, "sign", KEYBUNDLE_IDENTITY_DSA)?;
+            if store
+                .get_tri_public(identity)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .is_none()
+            {
+                anyhow::bail!(
+                    "keyring {} has no composite identity under {identity:?} — create one with:\n  \
+                     nkct --keyring-cmd gen-my-key --key-algo {TRI_ID_ALGO} --keybundle-handle {identity}",
+                    db.display()
+                );
+            }
+            let pass = prompt_keyring_passphrase(identity)?;
+            let (old_sk, old_pk) = unlock_raw_dsa_identity(&sign_rec, identity, &pass)?;
+            let new = store.unlock_tri_identity(identity, &pass).map_err(|e| {
+                anyhow::anyhow!(
+                    "{identity}:{TRI_ID_ALGO}: {e} (both identities are unlocked with one passphrase)"
+                )
+            })?;
+            let stmt = nkct::id_migration::sign_statement(
+                KEYBUNDLE_IDENTITY_DSA,
+                &old_sk,
+                &old_pk,
+                &new,
+                identity,
+                now,
+            )
+            .map_err(|e| anyhow::anyhow!("sign migration statement: {e}"))?;
+            nkct::utils::secure_write(out, &stmt, args.force)
+                .map_err(|e| anyhow::anyhow!("write migration statement {out}: {e}"))?;
+            println!(
+                "Wrote migration statement for {identity:?} to {out}\n  from {} (ML-DSA-65)\n  to   {} (composite)\n\
+                 Send it together with your v2 KeyBundle (--gen-keybundle --keybundle-version 2).\n\
+                 Contacts who pinned the first fingerprint run --keyring-cmd accept-migration.",
+                hex::encode(Sha3_256::digest(&old_pk)),
+                hex::encode(new.public().fingerprint())
+            );
+        }
+        "accept-migration" => {
+            // Contact side: the pin already in the keyring is the trust anchor.
+            // The statement must verify against it, and the new bundle against
+            // the identity the statement names; only then does the pin move,
+            // and only if it is still the one the statement was checked against.
+            let handle = args.keybundle_handle.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("keyring accept-migration requires --keybundle-handle <contact>")
+            })?;
+            let stmt_path = args.migration_statement.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("keyring accept-migration requires --migration-statement <file>")
+            })?;
+            let bundle_path = args.recipient_keybundle.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "keyring accept-migration requires --recipient-keybundle <the contact's v2 bundle>"
+                )
+            })?;
+            let entry = store
+                .get(handle)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .ok_or_else(|| anyhow::anyhow!("keyring has no contact {handle:?}"))?;
+            let stmt = std::fs::read(stmt_path)
+                .map_err(|e| anyhow::anyhow!("read migration statement {stmt_path}: {e}"))?;
+            let vm = nkct::id_migration::verify_statement(&stmt, &entry.fingerprint)
+                .map_err(|e| anyhow::anyhow!("migration statement rejected: {e}"))?;
+            let new_fp = vm.new_identity.fingerprint();
+            let bytes = std::fs::read(bundle_path)
+                .map_err(|e| anyhow::anyhow!("read keybundle {bundle_path}: {e}"))?;
+            nkct::keybundle::parse_and_verify_tri(&bytes, &new_fp).map_err(|e| {
+                anyhow::anyhow!("keybundle rejected (must be the v2 bundle of the migrated identity): {e}")
+            })?;
+            store
+                .repin(handle, &entry.fingerprint, &new_fp, &bytes, now)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "Migrated {handle:?} (statement signed as {:?})\n  from {}\n  to   {}",
+                vm.handle,
+                hex::encode(entry.fingerprint),
+                hex::encode(new_fp)
+            );
         }
         "gen-my-key" => {
             // Generate one of the user's OWN key pairs straight into the
@@ -2229,7 +2419,7 @@ fn run_keyring_command(args: &Args) -> anyhow::Result<()> {
             }
         }
         other => anyhow::bail!(
-            "unknown --keyring-cmd {other:?}; expected one of add|list|remove|import|authorize|revoke|gen-my-key|import-my-key|list-my-keys|remove-my-key"
+            "unknown --keyring-cmd {other:?}; expected one of add|list|remove|import|authorize|revoke|gen-my-key|import-my-key|list-my-keys|remove-my-key|migrate-id|accept-migration"
         ),
     }
     Ok(())
@@ -2272,6 +2462,19 @@ fn resolve_authz_fp(
             .get(handle)
             .map_err(|e| anyhow::anyhow!("keyring lookup {handle:?}: {e}"))?
             .ok_or_else(|| anyhow::anyhow!("keyring has no contact {handle:?}"))?;
+        // Grants are matched against the P2P handshake identity, which is
+        // still the ML-DSA-65 key. A v2 contact's pin is the composite
+        // fingerprint, which no handshake presents: granting to it does
+        // nothing, and revoking by it would leave the real grant in place.
+        if nkct::keybundle::bundle_version(&entry.bundle).ok()
+            == Some(nkct::keybundle::BUNDLE_VERSION_TRI)
+        {
+            anyhow::bail!(
+                "{handle:?} is pinned to a composite (v2) identity, but P2P still authenticates \
+                 with the ML-DSA-65 key — pass that key's fingerprint with \
+                 --recipient-fingerprint <64-hex> instead of --keybundle-handle"
+            );
+        }
         Ok(entry.fingerprint)
     } else if let Some(ref fp_hex) = args.recipient_fingerprint {
         parse_fingerprint_hex(fp_hex)
@@ -2303,6 +2506,41 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
     let expires_at = args
         .keybundle_expiry_secs
         .map(|s| created_at.saturating_add(s));
+
+    if args.keybundle_version == 2 {
+        // v2 is owned by the composite identity, which lives only in the
+        // keyring (gen-my-key --key-algo tri-id writes no key files).
+        if args.signing_privkey.is_some() {
+            anyhow::bail!(
+                "--keybundle-version 2 signs with the keyring's composite identity; \
+                 drop --signing-privkey"
+            );
+        }
+        let (owner, enc_keys) = keyring_bundle_keys_tri(
+            args.keyring_db.as_deref(),
+            &key_dir,
+            handle,
+            mode,
+            &args.kem_algo,
+        )?;
+        let keys: Vec<_> = enc_keys
+            .into_iter()
+            .map(|(usage, key)| (usage, key, created_at, expires_at))
+            .collect();
+        let bundle = keybundle::build_signed_tri(&owner, handle, created_at, &keys)
+            .map_err(|e| anyhow::anyhow!("build keybundle: {e}"))?;
+        nkct::utils::secure_write(output, &bundle, args.force)
+            .map_err(|e| anyhow::anyhow!("write keybundle {output}: {e}"))?;
+        println!(
+            "Wrote signed KeyBundle v2 ({} key(s), handle {handle:?}) to {output}.\n\
+             Share this composite fingerprint out-of-band so senders can pin your identity:\n  {}\n\
+             Senders who pinned your v1 bundle can move their pin with a migration statement \
+             (--keyring-cmd migrate-id).",
+            keys.len(),
+            hex::encode(owner.public().fingerprint())
+        );
+        return Ok(());
+    }
 
     let (owner_sk, owner_pk, keys): (_, _, Vec<(u8, Vec<u8>, u64, Option<u64>)>) =
         match resolve_key_path(&key_dir, args.signing_privkey.clone()) {

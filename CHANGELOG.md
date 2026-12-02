@@ -26,6 +26,13 @@ All notable changes to this project will be documented in this file.
   SLH-DSA の秘密鍵は、読み込みのたびに seed から公開鍵の root を計算し直して照合する
   （依存 crate は保存された root を写すだけで、差し替えられた root を見逃していた）。
   この ID はまだ署名やハンドシェイクでは使わない（後続の段で使う）。
+- **KeyBundle v2 と ID 移行声明を CLI から使えるようにした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 3 段目の後半）。
+  `--gen-keybundle --keybundle-version 2` は keyring の 3 鍵の複合 ID を持ち主にした束を出す。
+  `--keyring-cmd add`・`import`・`--recipient-keybundle`・`--recipient` は v1 と v2 のどちらの束も受け付け、
+  どちらが通るかは pin で決まる。`--keyring-cmd migrate-id` は旧 ML-DSA-65 の ID から複合 ID への
+  移行声明を書き、`--keyring-cmd accept-migration` は keyring に pin 済みの相手を、声明と v2 の束で
+  付け替える（pin が声明を検証したときのままの場合に限る）。使い方は [USAGE §1.1](./USAGE.md)。
+  P2P の認証とペアリングはまだ v1 のまま。
 - **KeyBundle v2（NKKB v2）と ID 移行声明（NKMI）をライブラリに追加した**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 3 段目）。
   NKKB v2 の所有者は Ed25519・ML-DSA-87・SLH-DSA の 3 鍵の ID で、自己署名は 3 つすべてが通らないと受け付けない。
   ピンは 3 鍵の指紋なので、v1 の束（ML-DSA 鍵の指紋でピン留め）と取り違えることはない。
