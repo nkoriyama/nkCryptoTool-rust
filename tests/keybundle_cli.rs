@@ -310,3 +310,74 @@ fn keyring_gen_my_key_never_touches_disk() {
     assert_eq!(fs::read(&plain).unwrap(), b"born in the keyring");
     let _ = fs::remove_dir_all(dir);
 }
+
+/// Run `nkct` with the test passphrase; return the output.
+fn nkct(args: &[&str]) -> std::process::Output {
+    Command::new(bin()).env("NK_PASSPHRASE", PASS).args(args).output().unwrap()
+}
+
+fn first_fp(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
+        .expect("fingerprint")
+        .to_string()
+}
+
+/// NKKB v2 and the migration statement, end to end: alice issues v1 and v2
+/// bundles and a statement from her keyring; bob, who pinned v1, moves the
+/// pin with the statement and encrypts to the v2 bundle; alice decrypts.
+#[test]
+fn keybundle_v2_migration_full_circle() {
+    let dir = "tests/tmp_kb_v2";
+    let _ = fs::remove_dir_all(dir);
+    let (a, b) = (format!("{dir}/alice"), format!("{dir}/bob"));
+    fs::create_dir_all(&b).unwrap();
+    for algo in ["ML-DSA-65", "ML-KEM-768", "tri-id"] {
+        let out = nkct(&["--keyring-cmd", "gen-my-key", "--key-algo", algo, "--keybundle-handle", "alice", "--key-dir", &a]);
+        assert!(out.status.success(), "gen {algo}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let (v1, v2, nkmi) = (format!("{dir}/a1.nkkb"), format!("{dir}/a2.nkkb"), format!("{dir}/a.nkmi"));
+    let gen = |ver: &str, path: &str| {
+        nkct(&["--mode", "pqc", "--gen-keybundle", "--keybundle-version", ver, "--keybundle-handle", "alice", "--key-dir", &a, "--keybundle-output", path])
+    };
+    let out = gen("1", &v1);
+    assert!(out.status.success(), "v1: {}", String::from_utf8_lossy(&out.stderr));
+    let fp1 = first_fp(&out);
+    let out = gen("2", &v2);
+    assert!(out.status.success(), "v2: {}", String::from_utf8_lossy(&out.stderr));
+    let fp2 = first_fp(&out);
+    assert_ne!(fp1, fp2);
+    let out = nkct(&["--keyring-cmd", "migrate-id", "--keybundle-handle", "alice", "--key-dir", &a, "--migration-statement", &nkmi]);
+    assert!(out.status.success(), "migrate-id: {}", String::from_utf8_lossy(&out.stderr));
+
+    // The v1 pin does not admit the v2 bundle.
+    let out = nkct(&["--keyring-cmd", "add", "--recipient-keybundle", &v2, "--recipient-fingerprint", &fp1, "--keybundle-handle", "alice", "--key-dir", &b]);
+    assert!(!out.status.success(), "v2 bundle passed under the v1 pin");
+    let out = nkct(&["--keyring-cmd", "add", "--recipient-keybundle", &v1, "--recipient-fingerprint", &fp1, "--key-dir", &b]);
+    assert!(out.status.success(), "add v1: {}", String::from_utf8_lossy(&out.stderr));
+
+    let accept = || {
+        nkct(&["--keyring-cmd", "accept-migration", "--keybundle-handle", "alice", "--migration-statement", &nkmi, "--recipient-keybundle", &v2, "--key-dir", &b])
+    };
+    let out = accept();
+    assert!(out.status.success(), "accept: {}", String::from_utf8_lossy(&out.stderr));
+    let out = nkct(&["--keyring-cmd", "list", "--key-dir", &b]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&fp2), "pin did not move");
+    // Replaying the statement fails: the pin is no longer the v1 one.
+    assert!(!accept().status.success(), "statement replayed");
+    // Authz by handle is refused for a v2 contact (P2P still uses ML-DSA).
+    let out = nkct(&["--keyring-cmd", "revoke", "--keybundle-handle", "alice", "--key-dir", &b]);
+    assert!(!out.status.success(), "revoke by v2 handle must be refused");
+
+    let input = format!("{dir}/in.txt");
+    fs::write(&input, "v2 full circle").unwrap();
+    let enc = format!("{dir}/out.enc");
+    let out = nkct(&["--mode", "pqc", "--encrypt", "--recipient", "alice", "--key-dir", &b, "--output-file", &enc, &input]);
+    assert!(out.status.success(), "encrypt: {}", String::from_utf8_lossy(&out.stderr));
+    let plain = format!("{dir}/out.txt");
+    let out = nkct(&["--mode", "pqc", "--decrypt", "--keybundle-handle", "alice", "--key-dir", &a, "--output-file", &plain, &enc]);
+    assert!(out.status.success(), "decrypt: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read(&plain).unwrap(), b"v2 full circle");
+    let _ = fs::remove_dir_all(dir);
+}
