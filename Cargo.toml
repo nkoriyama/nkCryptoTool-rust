@@ -164,6 +164,10 @@ ed25519-dalek = { version = "3" }
 # SLH-DSA (FIPS 205), the hash-based third of the composite identity
 # (PQ_DIVERSITY_DESIGN.md §4.2). Pinned: only release candidates exist so far.
 slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
+# Code-based KEM for the experimental multi-KEM file encryption (strategy 4,
+# PQ_DIVERSITY_DESIGN §3.3). FIPS 207 is not final, so this is behind the
+# `experimental-hqc` feature and pinned exactly: the encoding can change.
+hqc-kem = { version = "=0.1.0-rc.0", optional = true }
 pbkdf2 = { version = "0.12", optional = true }
 hmac = { version = "0.12", optional = true }
 
@@ -224,6 +228,10 @@ gui-file-transfer = ["gui", "rfd"]
 # MLS group chat GUI (P8). Adds the GroupChatWindow Slint component and
 # its Rust driver on top of the base `gui` + `mls` feature combination.
 gui-mls = ["gui", "mls"]
+# Experimental: strategy 4 file encryption (P-256 + ML-KEM + HQC-192). Wire
+# format and key files may change when FIPS 207 is final; no compatibility
+# is promised across releases.
+experimental-hqc = ["dep:hqc-kem"]
 backend-openssl = ["openssl", "openssl-sys", "foreign-types"]
 backend-openssl-vendored = ["backend-openssl", "openssl/vendored", "openssl-src"]
 backend-rustcrypto = [

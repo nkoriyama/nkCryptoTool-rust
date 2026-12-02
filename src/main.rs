@@ -99,6 +99,12 @@ struct Args {
     #[arg(long)]
     user_ecdh_privkey: Option<String>,
 
+    /// `--mode multi` (experimental): your HQC-192 private key. Defaults to
+    /// `<key-dir>/private_enc_multi_hqc.key`, like the other two multi keys.
+    #[cfg(feature = "experimental-hqc")]
+    #[arg(long)]
+    user_hqc_privkey: Option<String>,
+
     #[arg(long, alias = "my-sign-key")]
     signing_privkey: Option<String>,
 
@@ -855,6 +861,10 @@ async fn async_main() -> anyhow::Result<()> {
     config.user_privkey = resolve_key_path(&config.key_dir, args.user_privkey);
     config.user_mlkem_privkey = resolve_key_path(&config.key_dir, args.user_mlkem_privkey);
     config.user_ecdh_privkey = resolve_key_path(&config.key_dir, args.user_ecdh_privkey);
+    #[cfg(feature = "experimental-hqc")]
+    {
+        config.user_hqc_privkey = resolve_key_path(&config.key_dir, args.user_hqc_privkey);
+    }
     config.signing_privkey = resolve_key_path(&config.key_dir, args.signing_privkey);
     config.signing_pubkey = resolve_key_path(&config.key_dir, args.signing_pubkey);
     config.signature_file = args.signature;
@@ -866,6 +876,19 @@ async fn async_main() -> anyhow::Result<()> {
     // Keyring auto-match (GPG-style): a `--decrypt` with no explicit private-key
     // path resolves the needed key(s) from the keyring my-identities table via
     // the ciphertext header — see `keyring_automatch_decrypt`.
+    // `--mode multi` keys are files only for now (no keyring slot for HQC):
+    // default each one to its gen-enc-key name instead of the auto-match.
+    #[cfg(feature = "experimental-hqc")]
+    if operation == Operation::Decrypt && config.mode == CryptoMode::Multi {
+        let dir = config.key_dir.clone();
+        for (slot, part) in [
+            (&mut config.user_mlkem_privkey, "mlkem"),
+            (&mut config.user_ecdh_privkey, "ecdh"),
+            (&mut config.user_hqc_privkey, "hqc"),
+        ] {
+            slot.get_or_insert_with(|| format!("{dir}/private_enc_multi_{part}.key"));
+        }
+    }
     if operation == Operation::Decrypt
         && config.user_privkey.is_none()
         && config.user_mlkem_privkey.is_none()
@@ -960,6 +983,10 @@ async fn async_main() -> anyhow::Result<()> {
             let vb = nkct::keybundle::parse_and_verify_any(&bytes, KEYBUNDLE_IDENTITY_DSA, &pin)
                 .map_err(|e| anyhow::anyhow!("recipient keybundle rejected: {e}"))?;
             let (enc, hybrid) = select_bundle_keys_for_mode(&vb, config.mode)?;
+            #[cfg(feature = "experimental-hqc")]
+            if config.mode == CryptoMode::Multi {
+                config.recipient_hqc_key_bytes = Some(select_bundle_hqc_key(&vb)?);
+            }
             config.recipient_enc_key_bytes = enc;
             config.recipient_hybrid_key_bytes = hybrid;
         }
@@ -1236,6 +1263,7 @@ async fn async_main() -> anyhow::Result<()> {
             &config.user_privkey,
             &config.user_mlkem_privkey,
             &config.user_ecdh_privkey,
+            &config.user_hqc_privkey,
             &config.signing_privkey,
         ]
         .into_iter()
@@ -1269,6 +1297,8 @@ async fn async_main() -> anyhow::Result<()> {
         CryptoMode::ECC => CryptoProcessor::new(CryptoMode::ECC),
         CryptoMode::PQC => CryptoProcessor::new(CryptoMode::PQC),
         CryptoMode::Hybrid => CryptoProcessor::new(CryptoMode::Hybrid),
+        #[cfg(feature = "experimental-hqc")]
+        CryptoMode::Multi => CryptoProcessor::new(CryptoMode::Multi),
     };
 
     let provider = create_best_provider();
@@ -1440,7 +1470,38 @@ fn select_bundle_keys_for_mode(
             Some(need(KEY_USAGE_ENC, "ML-KEM")?),
             Some(need(KEY_USAGE_HYBRID, "P-256")?),
         )),
+        // The HQC key is picked by `select_bundle_hqc_key`.
+        #[cfg(feature = "experimental-hqc")]
+        CryptoMode::Multi => Ok((
+            Some(need(KEY_USAGE_ENC, "ML-KEM")?),
+            Some(need(KEY_USAGE_HYBRID, "P-256")?),
+        )),
     }
+}
+
+/// `--mode multi`: the bundle's HQC-192 key, with the same expiry policy.
+#[cfg(feature = "experimental-hqc")]
+fn select_bundle_hqc_key(vb: &nkct::keybundle::VerifiedKeyBundle) -> anyhow::Result<Vec<u8>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| anyhow::anyhow!("system clock is before the UNIX epoch: {e}"))?
+        .as_secs();
+    let k = vb
+        .keys
+        .iter()
+        .find(|k| k.key_usage == nkct::keybundle::KEY_USAGE_HQC)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "recipient keybundle has no HQC-192 key (usage 0x03) required for --mode multi \
+                 — the recipient makes one with --gen-keybundle --mode multi"
+            )
+        })?;
+    if let Some(exp) = k.expires_at {
+        if exp <= now {
+            anyhow::bail!("recipient keybundle HQC-192 key expired at {exp} (now {now})");
+        }
+    }
+    Ok(k.target_pk.clone())
 }
 
 /// Owner-side producer: build a signed NKKB KeyBundle binding this identity's
@@ -1465,6 +1526,7 @@ fn keyring_automatch_decrypt(
             1 => "ecc",
             2 => "pqc",
             3 => "hybrid",
+            4 => "multi",
             _ => "unknown",
         }
     }
@@ -1489,6 +1551,8 @@ fn keyring_automatch_decrypt(
         CryptoMode::ECC => 1u8,
         CryptoMode::PQC => 2,
         CryptoMode::Hybrid => 3,
+        #[cfg(feature = "experimental-hqc")]
+        CryptoMode::Multi => 4,
     };
     if peek.strategy != mode_byte {
         anyhow::bail!(
@@ -1580,6 +1644,8 @@ fn keyring_automatch_sign(
     let algo = match config.mode {
         CryptoMode::ECC => "P-256".to_string(),
         CryptoMode::PQC | CryptoMode::Hybrid => config.pqc_dsa_algo.clone(),
+        #[cfg(feature = "experimental-hqc")]
+        CryptoMode::Multi => config.pqc_dsa_algo.clone(),
     };
 
     let handle = handle.unwrap_or("me");
@@ -1871,6 +1937,11 @@ fn enc_slot_records(
             (KEY_USAGE_ENC, kem_algo.to_string()),
             (KEY_USAGE_HYBRID, "P-256".to_string()),
         ],
+        #[cfg(feature = "experimental-hqc")]
+        CryptoMode::Multi => anyhow::bail!(
+            "--mode multi keys are not in the keyring yet; pass --signing-privkey so the \
+             bundle is built from the key files (gen-enc-key --mode multi)"
+        ),
     };
     slots
         .into_iter()
@@ -2589,6 +2660,23 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
                             load_spki_der_pub(&format!("{key_dir}/public_enc_hybrid_ecdh.key"))?;
                         keys.push((KEY_USAGE_HYBRID, der, created_at, expires_at));
                     }
+                    #[cfg(feature = "experimental-hqc")]
+                    CryptoMode::Multi => {
+                        let ek = load_raw_pqc_pub(
+                            &format!("{key_dir}/public_enc_multi_mlkem.key"),
+                            &args.kem_algo,
+                        )?;
+                        keys.push((KEY_USAGE_ENC, ek, created_at, expires_at));
+                        let der =
+                            load_spki_der_pub(&format!("{key_dir}/public_enc_multi_ecdh.key"))?;
+                        keys.push((KEY_USAGE_HYBRID, der, created_at, expires_at));
+                        let path = format!("{key_dir}/public_enc_multi_hqc.key");
+                        let pem = std::fs::read_to_string(&path)
+                            .map_err(|e| anyhow::anyhow!("read {path}: {e}"))?;
+                        let pk = nkct::hqc::public_from_pem(&pem)
+                            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+                        keys.push((nkct::keybundle::KEY_USAGE_HQC, pk, created_at, expires_at));
+                    }
                 }
                 (owner_sk, owner_pk, keys)
             }
@@ -2683,6 +2771,10 @@ fn build_keybundle_bytes(
                         let der =
                             load_spki_der_pub(&format!("{key_dir}/public_enc_hybrid_ecdh.key"))?;
                         keys.push((KEY_USAGE_HYBRID, der, created_at, None));
+                    }
+                    #[cfg(feature = "experimental-hqc")]
+                    CryptoMode::Multi => {
+                        anyhow::bail!("pairing does not carry --mode multi bundles yet")
                     }
                 }
                 (owner_sk, owner_pk, keys)

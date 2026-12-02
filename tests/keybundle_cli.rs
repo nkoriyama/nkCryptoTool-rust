@@ -381,3 +381,73 @@ fn keybundle_v2_migration_full_circle() {
     assert_eq!(fs::read(&plain).unwrap(), b"v2 full circle");
     let _ = fs::remove_dir_all(dir);
 }
+
+/// `--mode multi` (strategy 4, experimental): the recipient's KeyBundle binds
+/// ML-KEM, P-256 and HQC-192; a multi sender uses all three, a hybrid sender
+/// can still use the same bundle, and the HQC key is required to decrypt.
+#[cfg(feature = "experimental-hqc")]
+#[test]
+fn multi_mode_full_circle() {
+    let dir = "tests/tmp_kb_multi";
+    let _ = fs::remove_dir_all(dir);
+    let (alice, eve) = (format!("{dir}/alice"), format!("{dir}/eve"));
+    for (args, what) in [
+        (vec!["--mode", "multi", "--gen-enc-key", "--key-dir", &alice], "gen multi"),
+        (vec!["--mode", "pqc", "--gen-sign-key", "--key-dir", &alice], "gen sign"),
+        (vec!["--mode", "multi", "--gen-enc-key", "--key-dir", &eve], "gen eve"),
+    ] {
+        let out = nkct(&args);
+        assert!(out.status.success(), "{what}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let bundle = format!("{dir}/alice.nkkb");
+    let sign = format!("{alice}/private_sign_pqc.key");
+    let out = nkct(&[
+        "--mode", "multi", "--gen-keybundle", "--key-dir", &alice, "--signing-privkey", &sign,
+        "--keybundle-handle", "alice", "--keybundle-output", &bundle,
+    ]);
+    assert!(out.status.success(), "gen-keybundle: {}", String::from_utf8_lossy(&out.stderr));
+    let fp = first_fp(&out);
+
+    let input = format!("{dir}/in.bin");
+    fs::write(&input, vec![0x5a; 200_000]).unwrap();
+    let enc = format!("{dir}/m.nkct");
+    let out = nkct(&[
+        "--mode", "multi", "--encrypt", "--recipient-keybundle", &bundle,
+        "--recipient-fingerprint", &fp, "--output-file", &enc, &input,
+    ]);
+    assert!(out.status.success(), "encrypt: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read(&enc).unwrap()[6], 4, "strategy byte");
+
+    let plain = format!("{dir}/m.out");
+    let out = nkct(&["--mode", "multi", "--decrypt", "--key-dir", &alice, "--output-file", &plain, &enc]);
+    assert!(out.status.success(), "decrypt: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read(&plain).unwrap(), fs::read(&input).unwrap());
+
+    // Alice's ECDH and ML-KEM keys with Eve's HQC key: refused, nothing written.
+    let bad = format!("{dir}/bad.out");
+    let eve_hqc = format!("{eve}/private_enc_multi_hqc.key");
+    let out = nkct(&[
+        "--mode", "multi", "--decrypt", "--key-dir", &alice, "--user-hqc-privkey", &eve_hqc,
+        "--output-file", &bad, &enc,
+    ]);
+    assert!(!out.status.success(), "decrypted without the right HQC key");
+    assert!(!Path::new(&bad).exists());
+
+    // A hybrid sender uses the same bundle's ML-KEM and P-256 keys.
+    let henc = format!("{dir}/h.nkct");
+    let out = nkct(&[
+        "--mode", "hybrid", "--encrypt", "--recipient-keybundle", &bundle,
+        "--recipient-fingerprint", &fp, "--output-file", &henc, &input,
+    ]);
+    assert!(out.status.success(), "hybrid encrypt: {}", String::from_utf8_lossy(&out.stderr));
+    let hout = format!("{dir}/h.out");
+    let out = nkct(&[
+        "--mode", "hybrid", "--decrypt",
+        "--user-mlkem-privkey", &format!("{alice}/private_enc_multi_mlkem.key"),
+        "--user-ecdh-privkey", &format!("{alice}/private_enc_multi_ecdh.key"),
+        "--output-file", &hout, &henc,
+    ]);
+    assert!(out.status.success(), "hybrid decrypt: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read(&hout).unwrap(), fs::read(&input).unwrap());
+    let _ = fs::remove_dir_all(dir);
+}

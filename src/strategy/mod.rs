@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 
 pub mod ecc;
 pub mod hybrid;
+#[cfg(feature = "experimental-hqc")]
+pub mod multi;
 pub mod pqc;
 pub mod streaming_aead;
 
@@ -20,6 +22,9 @@ pub enum StrategyType {
     ECC = 1,
     PQC = 2,
     Hybrid = 3,
+    /// P-256 + ML-KEM + HQC-192 (experimental, see `multi`).
+    #[cfg(feature = "experimental-hqc")]
+    Multi = 4,
 }
 
 pub trait CryptoStrategy: Send + Sync {
@@ -121,6 +126,11 @@ pub trait CryptoStrategy: Send + Sync {
     /// already authenticated in memory from a verified NKKB KeyBundle. Default
     /// no-op: strategies that do not perform P-256 ECDH ignore it.
     fn set_recipient_hybrid_key(&mut self, _p256_spki_der: Vec<u8>) {}
+
+    /// Inject the recipient's raw HQC-192 public key from a verified
+    /// KeyBundle (strategy 4 only). Default no-op.
+    #[cfg(feature = "experimental-hqc")]
+    fn set_recipient_hqc_key(&mut self, _raw_hqc_pk: Vec<u8>) {}
 
     /// Inject the user's own private key as its passphrase-encrypted PKCS#8
     /// **PEM text** (keyring my-identities auto-match). When set,

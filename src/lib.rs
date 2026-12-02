@@ -9,6 +9,8 @@ pub mod composite_sig;
 pub mod config;
 pub mod error;
 pub mod key;
+#[cfg(feature = "experimental-hqc")]
+pub mod hqc;
 pub mod id_migration;
 pub mod keybundle;
 pub mod network;
