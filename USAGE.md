@@ -19,6 +19,7 @@
 > `--gen-keybundle` が印字する値、`--recipient-fingerprint` で pin する値、P2P で相手を pin
 > する値 ── **全部同一**。これが identity そのもの。電話で 1 回照合すれば、以降はその値を
 > 使い回します（別々の値を管理する必要はありません）。
+> 例外は §1.1 の KeyBundle v2 で、こちらは 3 鍵の複合 ID の指紋（別の値）を pin する。
 
 ---
 
@@ -94,6 +95,46 @@ out-of-band（電話等）で送信者へ**渡す。指紋は §0 の `--fingerp
   unlock して秘密鍵との束縛を検証してから**署名するため、DB 内のレコードを差し替えても
   偽の公開鍵は束に入らない（鍵ファイル方式にはこの検証はない）。`--copy-bundle`
   （§7 ペアリング）も同様に省略可。
+
+### 1.1 KeyBundle v2（3 鍵の複合 ID）と、v1 からの移行
+
+v2 の束は ML-DSA-65 ではなく、keyring の **3 鍵の複合 ID**（Ed25519 + ML-DSA-87 +
+SLH-DSA-SHA2-128s）が持ち主になる。署名は 3 つすべてが通らないと受け付けない。
+複合 ID は keyring の中にしかないので、`--signing-privkey` は使えない。
+
+```bash
+# 持ち主側: 複合 ID を作り（1 回だけ）、v2 の束を出す
+nkct --keyring-cmd gen-my-key --key-algo tri-id --keybundle-handle alice
+nkct --mode pqc --gen-keybundle --keybundle-version 2 \
+    --keybundle-handle alice --keybundle-output alice-v2.nkkb
+#   → 複合 ID の指紋（v1 とは別の 64-hex）を表示
+```
+
+受け取る側は v1 と同じ手順（`--keyring-cmd add` / `--recipient-keybundle` +
+`--recipient-fingerprint`）で使える。どちらの版かは pin で決まり、v1 の指紋で v2 の束を
+通す（またはその逆）ことはできない。
+
+**すでに v1 の指紋を pin している相手には、移行声明で pin を付け替えてもらう**。指紋を
+電話で照合し直さなくてよい。旧い ML-DSA-65 の鍵が新しい複合 ID を保証し、複合 ID も
+連署する。
+
+```bash
+# 持ち主側: 同じ handle に旧 ML-DSA-65 と複合 ID の両方が要る（パスフレーズは共通）
+nkct --keyring-cmd migrate-id --keybundle-handle alice --migration-statement alice.nkmi
+#   → alice.nkmi と alice-v2.nkkb を相手に送る
+
+# 相手側: keyring に pin 済みの alice を、声明と v2 の束で付け替える
+nkct --keyring-cmd accept-migration --keybundle-handle alice \
+    --migration-statement alice.nkmi --recipient-keybundle alice-v2.nkkb
+```
+
+- 声明は keyring に**今** pin されている指紋に対して検証する。声明と束は改ざんされて
+  いない限り、どの経路で届いてもよい。
+- 付け替えは一度だけ通る。同じ声明をもう一度流しても、pin がもう旧い指紋ではないので拒否される。
+- P2P の認証・ペアリング・`--copy-bundle` はまだ v1（ML-DSA-65）のまま。
+  `authorize` で与えた権限も旧い指紋に付いたままで、付け替えでは動かない。付け替えた相手の
+  権限を `authorize` / `revoke` するときは、`--keybundle-handle` ではなく旧い指紋を
+  `--recipient-fingerprint` で渡す（handle で指定すると拒否される）。
 
 ### 送信者側（暗号化）
 ```bash

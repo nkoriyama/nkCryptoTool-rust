@@ -234,6 +234,45 @@ impl KeyringStore {
         Ok(out)
     }
 
+    /// Move `handle`'s pin from `expected_old` to `new_fp`, storing `bundle`,
+    /// in one write transaction. Refused unless the handle is currently pinned
+    /// to exactly `expected_old`: the caller has verified a migration statement
+    /// against that pin, and a pin that changed in between (or a missing
+    /// handle) must not be overwritten on the strength of that check.
+    pub fn repin(
+        &self,
+        handle: &str,
+        expected_old: &[u8; 32],
+        new_fp: &[u8; 32],
+        bundle: &[u8],
+        added_at: u64,
+    ) -> Result<()> {
+        validate_handle(handle)?;
+        let val = Self::encode(new_fp, added_at, bundle);
+        let w = self.db.begin_write().map_err(map_err)?;
+        {
+            let mut t = w.open_table(CONTACTS).map_err(map_err)?;
+            let current = match t.get(handle).map_err(map_err)? {
+                Some(v) => Self::decode(v.value())?.fingerprint,
+                None => {
+                    return Err(CryptoError::Parameter(format!(
+                        "keyring: no contact {handle:?} to migrate"
+                    )))
+                }
+            };
+            if &current != expected_old {
+                return Err(CryptoError::Parameter(format!(
+                    "keyring: {handle:?} is pinned to {}…, not the identity the \
+                     migration statement was checked against",
+                    hex::encode(&current[..8])
+                )));
+            }
+            t.insert(handle, val.as_slice()).map_err(map_err)?;
+        }
+        w.commit().map_err(map_err)?;
+        Ok(())
+    }
+
     /// Remove `handle`. Returns whether a row existed.
     pub fn remove(&self, handle: &str) -> Result<bool> {
         let w = self.db.begin_write().map_err(map_err)?;
@@ -1110,6 +1149,24 @@ mod tests {
         assert!(ks.remove("alice").unwrap());
         assert!(!ks.remove("alice").unwrap());
         assert!(ks.get("alice").unwrap().is_none());
+    }
+
+    #[test]
+    fn repin_moves_only_the_expected_pin() {
+        let path = tmp("repin");
+        let ks = KeyringStore::open(&path).unwrap();
+        let (old, new, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        ks.add("alice", &old, b"v1", 1).unwrap();
+        // Wrong expected pin, and a missing handle: refused, row untouched.
+        assert!(ks.repin("alice", &other, &new, b"v2", 2).is_err());
+        assert!(ks.repin("nobody", &old, &new, b"v2", 2).is_err());
+        assert_eq!(ks.get("alice").unwrap().unwrap().fingerprint, old);
+
+        ks.repin("alice", &old, &new, b"v2", 2).unwrap();
+        let e = ks.get("alice").unwrap().unwrap();
+        assert_eq!((e.fingerprint, e.bundle.as_slice(), e.added_at), (new, &b"v2"[..], 2));
+        // Replaying the same statement now fails: the pin is no longer `old`.
+        assert!(ks.repin("alice", &old, &new, b"v2", 3).is_err());
     }
 
     #[test]
