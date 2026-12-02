@@ -9,6 +9,7 @@ pub mod composite_sig;
 pub mod config;
 pub mod error;
 pub mod key;
+pub mod id_migration;
 pub mod keybundle;
 pub mod network;
 pub mod p2p;

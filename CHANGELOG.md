@@ -26,6 +26,12 @@ All notable changes to this project will be documented in this file.
   SLH-DSA の秘密鍵は、読み込みのたびに seed から公開鍵の root を計算し直して照合する
   （依存 crate は保存された root を写すだけで、差し替えられた root を見逃していた）。
   この ID はまだ署名やハンドシェイクでは使わない（後続の段で使う）。
+- **KeyBundle v2（NKKB v2）と ID 移行声明（NKMI）をライブラリに追加した**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 3 段目）。
+  NKKB v2 の所有者は Ed25519・ML-DSA-87・SLH-DSA の 3 鍵の ID で、自己署名は 3 つすべてが通らないと受け付けない。
+  ピンは 3 鍵の指紋なので、v1 の束（ML-DSA 鍵の指紋でピン留め）と取り違えることはない。
+  v1 にあった鍵ごとの keybind 署名は、自己署名と同じ内容しか守っていなかったので v2 ではなくした。
+  NKMI は、旧 ML-DSA の ID から 3 鍵の ID へピンを移すための声明で、旧鍵と新しい ID の両方が署名する。
+  CLI からはまだ使えない（次の段で入れる）。v1 の読み書きは変わらない。
 - **[リリース規約と手順](./docs/guides/RELEASING.md)**: バージョン番号がこの repo で
   何を意味するか（互換性の契約は crate の版ではなく ALPN の版が担う）、いつ出すか、
   rc をいつ使うか、リリースの手順、失敗したときの戻し方、そして 2.2.0 の失敗から来る
