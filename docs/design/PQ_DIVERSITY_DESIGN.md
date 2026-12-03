@@ -473,7 +473,7 @@ Pi 4 での接続時間の判断を待つ必要がなく、ID の移行も1回�
 | Phase | 内容 | 着手条件 |
 |---|---|---|
 | 0 | §5 の前提改修。Pi 4（暗号拡張なし）と x86 で SLH-DSA-128s/f・192s/f、HQC-128/192、prekey 一括補充の 3重署名時間を計測する | いつでも |
-| 1 | B の一括実装: 3系統の統一 ID、P2P ハンドシェイクの2重 AND 化（新 ALPN）、オフラインの箇所（NKKB v2、pairing、prekey / NKB1、NKCS v3）の3重 AND 化、ID の移行手順 | Phase 0 の計測と、`slh-dsa` クレートの安定版（または openssl バックエンド限定で先行） |
+| 1 | B の一括実装: 3系統の統一 ID、P2P ハンドシェイクの2重 AND 化（新 ALPN）、オフラインの箇所（NKKB v2、pairing、prekey / NKB1、NKCS v3）の3重 AND 化、ID の移行手順 | Phase 0 の計測と、`slh-dsa` クレートの安定版（または openssl バックエンド限定で先行）。**2026-12-03 完了**（#112–#123、手順書は [PQ_MIGRATION_GUIDE](../guides/PQ_MIGRATION_GUIDE.md)。prekey は 2重 AND に変更、§4.3） |
 | 2 | A の P2P ハンドシェイクとファイル暗号化（strategy 4、HQC 併用） | **FIPS 207 の確定**、または格子の暗号解析に信頼できる進展が出たとき（その場合は確定を待たず、ドラフト準拠で入れて後で追従する）。**後者は 2026-11 の Anthropic の結果（§0.1）で満たされたと判断する** |
 | 3 | A の MLS / PQFS / at-rest（新 suite、グループの作り直し） | Phase 2 の運用実績 |
 

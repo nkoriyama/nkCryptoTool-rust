@@ -18,6 +18,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **[耐量子の多様化への移行ガイド](./docs/guides/PQ_MIGRATION_GUIDE.md)**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 7 段目）。
+  旧来の ML-DSA-65 の ID と ML-KEM-768 の鍵から、3 鍵の複合 ID と ML-KEM-1024 へ移る手順を、推奨の順序と機能ごと
+  （KeyBundle と移行声明、ファイル署名、P2P、ペアリング、PQFS、`--mode ecc`、HQC）にまとめた。
 - **PQFS の prekey と受信者の束（NKB）を、3 鍵の複合 ID で署名できるようにした（`--prekey-cmd … --tri-id`）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 6 段目の後半）。
   受信者の束は version 2 になり、持ち主は複合 ID、自己署名は 3 つすべて（Ed25519・ML-DSA-87・SLH-DSA）が必要。
   送信者が pin する指紋は複合 ID の指紋になる（v1 の束の pin は引き継がれない）。prekey は 1 つずつ Ed25519 ‖ ML-DSA-87 で
