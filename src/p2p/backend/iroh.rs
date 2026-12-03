@@ -639,7 +639,16 @@ impl IrohEndpoint {
                 ));
             }
         };
+        // v4 handshake ALPNs first: the accepting side picks the first of its
+        // ALPNs that the client offered, so a new client (which offers v4 and
+        // v3) gets v4 and an old one (v3 only) still gets v3.
         let mut builder = preset_builder.alpns(vec![
+            crate::network::ALPN_CHAT_V4.to_vec(),
+            crate::network::ALPN_FILE_V4.to_vec(),
+            crate::network::ALPN_SHELL_V4.to_vec(),
+            crate::network::ALPN_FWD_V4.to_vec(),
+            crate::network::ALPN_SCP_V4.to_vec(),
+            crate::network::ALPN_PAIRING_V4.to_vec(),
             ALPN_CHAT.to_vec(),
             ALPN_FILE.to_vec(),
             ALPN_MLS.to_vec(),
@@ -721,6 +730,12 @@ impl IrohEndpoint {
             .map_err(|e| CryptoError::Parameter(e.to_string()))?;
 
         let protocols = vec![
+            crate::p2p::P2pProtocol(crate::network::ALPN_CHAT_V4),
+            crate::p2p::P2pProtocol(crate::network::ALPN_FILE_V4),
+            crate::p2p::P2pProtocol(crate::network::ALPN_SHELL_V4),
+            crate::p2p::P2pProtocol(crate::network::ALPN_FWD_V4),
+            crate::p2p::P2pProtocol(crate::network::ALPN_SCP_V4),
+            crate::p2p::P2pProtocol(crate::network::ALPN_PAIRING_V4),
             crate::p2p::P2pProtocol(ALPN_CHAT),
             crate::p2p::P2pProtocol(ALPN_FILE),
             crate::p2p::P2pProtocol(ALPN_MLS),
@@ -824,6 +839,48 @@ impl crate::p2p::P2pEndpoint for IrohEndpoint {
             *slot = Some(std::sync::Arc::new(IrohConnMetrics { conn: connection.clone() }));
         }
         Ok(Box::new(IrohBiStream { send, recv }))
+    }
+
+    async fn connect_offering(
+        &self,
+        addr: &crate::p2p::PeerAddr,
+        protocols: &[crate::p2p::P2pProtocol],
+    ) -> std::result::Result<(Box<dyn crate::p2p::P2pStream>, crate::p2p::P2pProtocol), crate::p2p::P2pError>
+    {
+        let (first, rest) = protocols
+            .split_first()
+            .ok_or_else(|| crate::p2p::P2pError::Connect("no protocol offered".to_string()))?;
+        let node_addr = iroh_node_addr_from_peer(addr, self.configured_relay.as_ref())
+            .map_err(|e| crate::p2p::P2pError::Backend(e.to_string()))?;
+        let opts = iroh::endpoint::ConnectOptions::new()
+            .with_additional_alpns(rest.iter().map(|p| p.0.to_vec()).collect());
+        let connection = self
+            .endpoint
+            .connect_with_opts(node_addr, first.0, opts)
+            .await
+            .map_err(|e| crate::p2p::P2pError::Connect(e.to_string()))?
+            .await
+            .map_err(|e| crate::p2p::P2pError::Connect(e.to_string()))?;
+        // The server chose; it can only choose something we offered (TLS
+        // rejects anything else), but map it back rather than assume.
+        let selected = protocols
+            .iter()
+            .copied()
+            .find(|p| p.0 == connection.alpn())
+            .ok_or_else(|| {
+                crate::p2p::P2pError::Connect(format!(
+                    "peer selected an ALPN we did not offer: {:?}",
+                    String::from_utf8_lossy(connection.alpn())
+                ))
+            })?;
+        let (send, recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| crate::p2p::P2pError::Connect(format!("open_bi: {}", e)))?;
+        if let Ok(mut slot) = self.last_metrics.lock() {
+            *slot = Some(std::sync::Arc::new(IrohConnMetrics { conn: connection.clone() }));
+        }
+        Ok((Box::new(IrohBiStream { send, recv }), selected))
     }
 
     fn last_connect_metrics(&self) -> Option<std::sync::Arc<dyn crate::p2p::ConnMetrics>> {
@@ -1106,6 +1163,66 @@ mod tests {
             let processor = new_iroh_with_io_for_test(client_config, Arc::new(TestIOProvider)).await;
             processor.run_connect().await
         }).await;
+        assert!(client_res.unwrap().is_ok());
+    }
+
+    /// Real iroh, handshake v4: a server that refuses v3 and publishes a
+    /// static ML-KEM-1024 key (#12) while its `--kem-algo` stays at the
+    /// ML-KEM-768 default. The client offers v4 and v3, so success needs TLS
+    /// to pick v4, both v4 signatures to verify under the v4 context, #12's
+    /// level to come from the key, and the ticket's enc fingerprint (which
+    /// the client pins) to be computed from the 1024 key.
+    #[tokio::test]
+    #[serial]
+    async fn test_iroh_handshake_v4_with_static_mlkem1024() {
+        reset_state();
+        let dir = tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+        let (s_priv, s_pub, _) = backend::pqc_keygen_dsa("ML-DSA-65").unwrap();
+        let (c_priv, c_pub, _) = backend::pqc_keygen_dsa("ML-DSA-65").unwrap();
+        let (k_priv, k_pub, _) = backend::pqc_keygen_kem("ML-KEM-1024").unwrap();
+        let pem_priv = |raw: &[u8], a: &str| utils::wrap_to_pem(&utils::wrap_pqc_priv_to_pkcs8(raw, a).unwrap(), "PRIVATE KEY");
+        let pem_pub = |raw: &[u8], a: &str| utils::wrap_to_pem(&utils::wrap_pqc_pub_to_spki(raw, a).unwrap(), "PUBLIC KEY");
+        fs::write(p("s.priv"), pem_priv(&s_priv, "ML-DSA-65")).unwrap();
+        fs::write(p("s.pub"), pem_pub(&s_pub, "ML-DSA-65")).unwrap();
+        fs::write(p("c.priv"), pem_priv(&c_priv, "ML-DSA-65")).unwrap();
+        fs::write(p("c.pub"), pem_pub(&c_pub, "ML-DSA-65")).unwrap();
+        fs::write(p("k.priv"), pem_priv(&k_priv, "ML-KEM-1024")).unwrap();
+        let s_fp: [u8; 32] = Sha3_256::digest(&s_pub).into();
+        let k_fp: [u8; 32] = Sha3_256::digest(&k_pub).into();
+
+        let (ticket_tx, ticket_rx) = tokio::sync::oneshot::channel();
+        let mut server_config = CryptoConfig::default();
+        server_config.transport = crate::config::TransportKind::Iroh;
+        server_config.signing_privkey = Some(p("s.priv"));
+        server_config.signing_pubkey = Some(p("c.pub"));
+        server_config.user_privkey = Some(p("k.priv"));
+        server_config.no_legacy_handshake = true;
+        server_config.handshake_timeout = 30;
+        assert_eq!(server_config.pqc_kem_algo, "ML-KEM-768");
+        let _server_task = tokio::spawn(async move {
+            let mut processor = new_iroh_with_io_for_test(server_config, Arc::new(TestIOProvider)).await;
+            processor.preload_allowlist().await.unwrap();
+            let _ = processor.start_with_ticket_callback(|ticket| {
+                let _ = ticket_tx.send(ticket.to_string());
+            }).await;
+        });
+        let ticket_str = ticket_rx.await.unwrap();
+        // The ticket the server made must already carry the 1024 key's fp.
+        let t = crate::ticket::Ticket::from_str(&ticket_str).unwrap();
+        assert_eq!((t.pqc_fp_algo & 2, t.pqc_enc_fp), (2, k_fp));
+
+        let mut client_config = CryptoConfig::default();
+        client_config.transport = crate::config::TransportKind::Iroh;
+        client_config.connect_addr = Some(modify_ticket(&ticket_str, Some(s_fp), Some(k_fp)));
+        client_config.signing_privkey = Some(p("c.priv"));
+        client_config.signing_pubkey = Some(p("s.pub"));
+        client_config.handshake_timeout = 30;
+        let client_res = tokio::time::timeout(Duration::from_secs(60), async {
+            let processor = new_iroh_with_io_for_test(client_config, Arc::new(TestIOProvider)).await;
+            processor.run_connect().await
+        })
+        .await;
         assert!(client_res.unwrap().is_ok());
     }
 

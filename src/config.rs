@@ -165,6 +165,13 @@ pub struct CryptoConfig {
     /// than defaulted. When not, code that can read the level from a key
     /// (KeyBundle building) does so instead of enforcing the default.
     pub pqc_kem_algo_explicit: bool,
+    /// P2P, per connection: this handshake runs over a v4 ALPN (ML-KEM-1024
+    /// ephemeral, v4 signature context and KDF label). Set by the ALPN
+    /// dispatch on the responder and from the selected ALPN on the initiator.
+    pub handshake_v4: bool,
+    /// P2P: speak only the v4 handshake. A server refuses the v3 ALPNs; a
+    /// client offers only v4 (`--no-legacy-handshake`).
+    pub no_legacy_handshake: bool,
     pub pqc_dsa_algo: String,
     pub use_parallel: bool,
     pub is_recursive: bool,
@@ -361,6 +368,8 @@ impl Default for CryptoConfig {
             aead_algo: "AES-256-GCM".to_string(),
             pqc_kem_algo: "ML-KEM-768".to_string(),
             pqc_kem_algo_explicit: false,
+            handshake_v4: false,
+            no_legacy_handshake: false,
             pqc_dsa_algo: "ML-DSA-65".to_string(),
             use_parallel: false,
             is_recursive: false,

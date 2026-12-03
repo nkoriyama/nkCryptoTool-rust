@@ -207,3 +207,5 @@ pub fn mlkem_ct_len(algo: &str) -> Option<usize> {
 /// **not** the raw 65-byte SEC1 point. Both backends emit SPKI DER here (measured
 /// 91 bytes); the design's "P-256=65" assumed raw SEC1, which this code does not use.
 pub const P256_SPKI_DER_LEN: usize = 91;
+/// SubjectPublicKeyInfo DER of an uncompressed P-384 point (v4 handshake).
+pub const P384_SPKI_DER_LEN: usize = 120;

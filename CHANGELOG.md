@@ -18,6 +18,15 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **P2P ハンドシェイク v4: 鍵交換を ML-KEM-1024 にした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 5 段目の前半）。
+  chat・file・shell・fwd・scp・pairing の各 ALPN に v4 版（`nkct/chat/3`・`nkct/file/4`・`nkct/shell/3`・`nkct/fwd/3`・`nkct/scp/4`・
+  `nkct/pairing/2`）を足した。v4 はエフェメラル ML-KEM を `--kem-algo` によらず ML-KEM-1024 にし、古典側の ECDH を
+  P-256 から P-384 にし（CNSA 1.0 の曲線。NSA の勧告は P-384/P-521 以外の楕円曲線を非承認として棚卸しの対象に挙げる）、署名コンテキストと
+  KDF のラベルも分けたので、v3 と v4 の署名や鍵が混ざることはない。クライアントは v4 と v3 の両方を提示し、
+  サーバ（v4 を優先）が選ぶ。新しい者同士は v4、片方が旧版なら v3 で、旧版とも引き続きつながる。
+  `--no-legacy-handshake` で v4 だけにできる（サーバは v3 を拒否し、クライアントは v3 を提示しない）。
+  v4 では、サーバの静的 ML-KEM 鍵（#12）とチケットの暗号化鍵の指紋を、鍵の OID から読んだ強度で扱う。
+  認証（Ed25519 ‖ ML-DSA-87 の 3 鍵 ID への移行）は後半で入れる。
 - **ファイル署名 NKCS v3: 3 鍵の複合 ID で署名できるようにした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 4 段目）。
   `--sign --sig-version 3` は keyring の複合 ID で、Ed25519・ML-DSA-87・SLH-DSA の 3 つの署名を付ける。
   `--verify` は署名ファイルから v3 を判別し、3 つすべての検証を求める。署名者の公開鍵は署名ファイルに入れ、
@@ -64,8 +73,8 @@ All notable changes to this project will be documented in this file.
   鍵の OID から方式を読む（これまでは `--kem-algo` の既定 768 と一致しない鍵を拒否していた）。keyring から作るときは、
   その ID の最も強い ML-KEM 鍵を束ねる。`--kem-algo` を明示したときは、鍵がその方式でなければ拒否する。
   P2P のハンドシェイクは交渉がないため、既存のピアとつながるよう ML-KEM-768 のまま（新 ALPN で 1024 にする）。
-  P2P サーバに `--user-privkey` で静的な ML-KEM 鍵を渡す使い方は、`--kem-algo` がハンドシェイク全体の方式も決めるため、
-  当面は `--kem-algo ML-KEM-768` で作った鍵を使うこと（1024 の鍵を渡すと、接続のたびに OID の不一致で失敗する）。
+  P2P サーバに `--user-privkey` で静的な ML-KEM 鍵を渡す場合、v4 ハンドシェイク（下記）の相手にはどの強度の鍵でもよいが、
+  v3 の相手（旧版）には `--kem-algo` と同じ強度の鍵でないとつながらない。
 - **`--kem-algo` / `--dsa-algo` は、対応している値以外を起動時に拒否する**（ML-KEM-512/768/1024、
   ML-DSA-44/65/87）。これまでは任意の文字列を受け付け、長さ表にない名前ではハンドシェイクの長さ検査が
   素通りになっていた。ハンドシェイク側も、未知の方式は検査を飛ばさず拒否するようにした。

@@ -50,6 +50,51 @@ mod hs_flags {
 /// and verify sides use it — flipping from `""` is a wire break, paired with the
 /// ALPN bump below so old/new peers fail cleanly.
 const HANDSHAKE_CTX_IROH: &[u8] = b"nkct-handshake-iroh-v1";
+/// Signature context of the v4 handshake (the `*_V4` ALPNs: ML-KEM-1024
+/// ephemeral, PQ_DIVERSITY_DESIGN Phase 1 step 5a). A distinct context and
+/// KDF label per version mean a v3 and a v4 run never accept each other's
+/// signatures or derive the same keys, even over identical transcripts.
+const HANDSHAKE_CTX_IROH_V4: &[u8] = b"nkct-handshake-iroh-v2";
+const HANDSHAKE_KDF_INFO_V3: &str = "nk-auth-v3";
+const HANDSHAKE_KDF_INFO_V4: &str = "nk-auth-v4";
+
+fn handshake_ctx(config: &CryptoConfig) -> &'static [u8] {
+    if config.handshake_v4 { HANDSHAKE_CTX_IROH_V4 } else { HANDSHAKE_CTX_IROH }
+}
+
+/// The ephemeral ECDH curve of the classical half and its SPKI DER length:
+/// P-384 under v4 (CNSA 1.0's curve; NSA's 2026-12 advisory lists curves
+/// other than P-384/P-521 as not approved), P-256 under v3 as before.
+fn handshake_ecdh(config: &CryptoConfig) -> (&'static str, usize) {
+    if config.handshake_v4 {
+        ("secp384r1", backend::P384_SPKI_DER_LEN)
+    } else {
+        ("prime256v1", backend::P256_SPKI_DER_LEN)
+    }
+}
+
+fn handshake_kdf_info(config: &CryptoConfig) -> &'static str {
+    if config.handshake_v4 { HANDSHAKE_KDF_INFO_V4 } else { HANDSHAKE_KDF_INFO_V3 }
+}
+
+/// The ML-KEM parameter set of a decrypted PKCS#8 private key, from its OID.
+fn mlkem_algo_of_pkcs8(der: &[u8]) -> Result<&'static str> {
+    backend::ML_KEM_ALGOS
+        .into_iter()
+        .find(|a| crate::utils::unwrap_pqc_priv_from_pkcs8(der, a).is_ok())
+        .ok_or_else(|| CryptoError::Parameter("static key is not an ML-KEM private key".into()))
+}
+
+/// The level of the responder's static ML-KEM key (#12): under v4 whatever
+/// the key is (its OID says), under v3 `--kem-algo` as before, since a v3
+/// initiator checks #12 against its own `--kem-algo`.
+fn static_kem_algo(config: &CryptoConfig, decrypted_der: &[u8]) -> Result<String> {
+    if config.handshake_v4 {
+        Ok(mlkem_algo_of_pkcs8(decrypted_der)?.to_string())
+    } else {
+        Ok(config.pqc_kem_algo.clone())
+    }
+}
 
 /// Reject a handshake field whose length is not the fixed size expected for the
 /// negotiated algorithm (KEY_EXCHANGE_DESIGN.md §10(B), parser robustness B):
@@ -494,6 +539,10 @@ impl NetworkProcessor {
             let raw_priv = crate::utils::unwrap_pqc_priv_from_pkcs8(&decrypted, algo)?;
             backend::pqc_pub_from_priv_dsa(algo, &raw_priv)?
         } else {
+            // "detect": the ticket's enc fingerprint is SHA3 of the raw ek
+            // whatever its level, so read the level from the key's OID
+            // instead of requiring --kem-algo to match it.
+            let algo = if algo == "detect" { mlkem_algo_of_pkcs8(&decrypted)? } else { algo };
             let raw_priv = crate::utils::unwrap_pqc_priv_from_pkcs8(&decrypted, algo)?;
             backend::pqc_pub_from_priv_kem(algo, &raw_priv)?
         };
@@ -537,7 +586,7 @@ impl NetworkProcessor {
         let sign_fp = self.signing_identity_fp()?;
 
         let enc_fp = self.config.user_privkey.as_ref()
-            .map(|path| self.get_pqc_fingerprint(path, &self.config.pqc_kem_algo, false))
+            .map(|path| self.get_pqc_fingerprint(path, "detect", false))
             .transpose()?;
 
         let ticket = Ticket::new(local_addr, sign_fp, enc_fp);
@@ -679,7 +728,21 @@ impl NetworkProcessor {
                 config.forward_mode = false;
                 config.scp_mode = false;
                 config.pairing_mode = false;
-                if incoming.protocol.0 == ALPN_CHAT {
+                // v4 ALPNs carry the same protocols with the v4 handshake
+                // (ML-KEM-1024); dispatch on the v3 name from here on.
+                let (alpn, v4) = crate::network::handshake_alpn_base(incoming.protocol.0);
+                if !v4 && config.no_legacy_handshake && crate::network::handshake_alpn_v4(alpn).is_some() {
+                    eprintln!(
+                        "Rejecting {}: this node accepts only the v4 handshake (--no-legacy-handshake)",
+                        String::from_utf8_lossy(alpn)
+                    );
+                    return;
+                }
+                config.handshake_v4 = v4;
+                if v4 {
+                    config.pqc_kem_algo = crate::network::HANDSHAKE_V4_KEM.to_string();
+                }
+                if alpn == ALPN_CHAT {
                     // Gated like every other service. Chat is the most
                     // sensitive of them to leave open by default: the server
                     // half of `chat_loop` reads this process's real stdin and
@@ -694,7 +757,7 @@ impl NetworkProcessor {
                         return;
                     }
                     config.chat_mode = true;
-                } else if incoming.protocol.0 == ALPN_FILE {
+                } else if alpn == ALPN_FILE {
                     // Same gate: the file-receive arm writes up to MAX_FILE_SIZE
                     // of peer-chosen bytes to this process's stdout.
                     if !chat_allowed {
@@ -706,25 +769,25 @@ impl NetworkProcessor {
                         return;
                     }
                     config.file_mode = true;
-                } else if incoming.protocol.0 == crate::network::ALPN_SHELL {
+                } else if alpn == crate::network::ALPN_SHELL {
                     if !shell_allowed {
                         eprintln!("Rejecting nkct/shell/2: this node is not a shell server");
                         return;
                     }
                     config.shell_mode = true;
-                } else if incoming.protocol.0 == crate::network::ALPN_FWD {
+                } else if alpn == crate::network::ALPN_FWD {
                     if !forward_allowed {
                         eprintln!("Rejecting nkct/fwd/2: this node is not a forward server");
                         return;
                     }
                     config.forward_mode = true;
-                } else if incoming.protocol.0 == crate::network::ALPN_SCP {
+                } else if alpn == crate::network::ALPN_SCP {
                     if !scp_allowed {
                         eprintln!("Rejecting nkct/scp/3: this node is not an scp server");
                         return;
                     }
                     config.scp_mode = true;
-                } else if incoming.protocol.0 == crate::network::ALPN_PAIRING {
+                } else if alpn == crate::network::ALPN_PAIRING {
                     if !pairing_allowed {
                         eprintln!("Rejecting nkct/pairing/1: this node is not a pairing server");
                         return;
@@ -796,7 +859,7 @@ impl NetworkProcessor {
         let sign_fp = self.signing_identity_fp()?;
 
         let enc_fp = self.config.user_privkey.as_ref()
-            .map(|path| self.get_pqc_fingerprint(path, &self.config.pqc_kem_algo, false))
+            .map(|path| self.get_pqc_fingerprint(path, "detect", false))
             .transpose()?;
 
         let ticket = Ticket::new(local_addr, sign_fp, enc_fp);
@@ -873,7 +936,18 @@ impl NetworkProcessor {
         // (which serves exactly one connection through this path) would hand a
         // peer that dials `nkct/chat/2` an interactive session against the
         // server's own stdin instead of the pairing exchange it advertises.
-        if incoming.protocol.0 == ALPN_CHAT {
+        let (alpn, v4) = crate::network::handshake_alpn_base(incoming.protocol.0);
+        if !v4 && config.no_legacy_handshake && crate::network::handshake_alpn_v4(alpn).is_some() {
+            return Err(CryptoError::Parameter(format!(
+                "{} refused: this node accepts only the v4 handshake (--no-legacy-handshake)",
+                String::from_utf8_lossy(alpn)
+            )));
+        }
+        config.handshake_v4 = v4;
+        if v4 {
+            config.pqc_kem_algo = crate::network::HANDSHAKE_V4_KEM.to_string();
+        }
+        if alpn == ALPN_CHAT {
             if !chat_allowed {
                 return Err(CryptoError::Parameter(
                     "chat (nkct/chat/2) is not enabled on this node".to_string(),
@@ -886,7 +960,7 @@ impl NetworkProcessor {
                 ));
             }
             config.chat_mode = true;
-        } else if incoming.protocol.0 == ALPN_FILE {
+        } else if alpn == ALPN_FILE {
             if !chat_allowed {
                 return Err(CryptoError::Parameter(
                     "file receive (nkct/file/1) is not enabled on this node".to_string(),
@@ -899,28 +973,28 @@ impl NetworkProcessor {
                 ));
             }
             config.file_mode = true;
-        } else if incoming.protocol.0 == crate::network::ALPN_SHELL {
+        } else if alpn == crate::network::ALPN_SHELL {
             if !shell_allowed {
                 return Err(CryptoError::Parameter(
                     "shell (nkct/shell/2) is not enabled on this node".to_string(),
                 ));
             }
             config.shell_mode = true;
-        } else if incoming.protocol.0 == crate::network::ALPN_FWD {
+        } else if alpn == crate::network::ALPN_FWD {
             if !forward_allowed {
                 return Err(CryptoError::Parameter(
                     "forward (nkct/fwd/2) is not enabled on this node".to_string(),
                 ));
             }
             config.forward_mode = true;
-        } else if incoming.protocol.0 == crate::network::ALPN_SCP {
+        } else if alpn == crate::network::ALPN_SCP {
             if !scp_allowed {
                 return Err(CryptoError::Parameter(
                     "scp (nkct/scp/3) is not enabled on this node".to_string(),
                 ));
             }
             config.scp_mode = true;
-        } else if incoming.protocol.0 == crate::network::ALPN_PAIRING {
+        } else if alpn == crate::network::ALPN_PAIRING {
             if !pairing_allowed {
                 return Err(CryptoError::Parameter(
                     "pairing (nkct/pairing/1) is not enabled on this node".to_string(),
@@ -992,7 +1066,7 @@ impl NetworkProcessor {
             tb.append_raw(local_peer_id.as_bytes()); // #2 server id
 
             let client_ecc_pub = CommonProcessor::read_vec(&mut reader).await?;
-            ensure_field_len("#3 initiator P-256", client_ecc_pub.len(), Some(backend::P256_SPKI_DER_LEN))?;
+            ensure_field_len("#3 initiator ECDH", client_ecc_pub.len(), Some(handshake_ecdh(config).1))?;
             let client_kem_pub = CommonProcessor::read_vec(&mut reader).await?;
             ensure_field_len("#4 initiator ML-KEM ek", client_kem_pub.len(), backend::mlkem_ek_len(&config.pqc_kem_algo))?;
 
@@ -1049,7 +1123,7 @@ impl NetworkProcessor {
 
                 let sig = CommonProcessor::read_vec(&mut reader).await?;
                 ensure_field_len("sig_I", sig.len(), backend::mldsa_sig_len(&config.pqc_dsa_algo))?;
-                if !backend::pqc_verify(&config.pqc_dsa_algo, pk, tb.snapshot(), &sig, HANDSHAKE_CTX_IROH)? {
+                if !backend::pqc_verify(&config.pqc_dsa_algo, pk, tb.snapshot(), &sig, handshake_ctx(config))? {
                     return Err(CryptoError::SignatureVerification);
                 }
 
@@ -1161,10 +1235,11 @@ impl NetworkProcessor {
             }
 
             let kem_algo = config.pqc_kem_algo.clone();
+            let (ecdh_curve, _) = handshake_ecdh(config);
             let client_ecc_pub_clone = client_ecc_pub.clone();
             let client_kem_pub_clone = client_kem_pub.clone();
             let (server_ecc_pub, ss_ecc, kem_ss, kem_ct) = tokio::task::spawn_blocking(move || {
-                let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair("prime256v1")?;
+                let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair(ecdh_curve)?;
                 let ss_ecc = backend::ecc_dh(&ecc_priv, &client_ecc_pub_clone, None)?;
                 let (k_ss, k_ct) = backend::pqc_encap(&kem_algo, &client_kem_pub_clone)?;
                 Ok::<(Vec<u8>, Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, Vec<u8>), CryptoError>((
@@ -1210,8 +1285,9 @@ impl NetworkProcessor {
                         let kem_pem = std::str::from_utf8(&kem_bytes).map_err(|_| CryptoError::Parameter("Invalid UTF-8 in key".to_string()))?;
                         let kem_der = crate::utils::unwrap_from_pem(kem_pem, "PRIVATE KEY")?;
                         let kem_decrypted = crate::utils::extract_raw_private_key(&kem_der, config.passphrase.as_deref().map(|s| s.as_str()))?;
-                        let raw_kem_priv = crate::utils::unwrap_pqc_priv_from_pkcs8(&kem_decrypted, &config.pqc_kem_algo)?;
-                        raw_kem_pub = backend::pqc_pub_from_priv_kem(&config.pqc_kem_algo, &raw_kem_priv)?;
+                        let static_algo = static_kem_algo(config, &kem_decrypted)?;
+                        let raw_kem_priv = crate::utils::unwrap_pqc_priv_from_pkcs8(&kem_decrypted, &static_algo)?;
+                        raw_kem_pub = backend::pqc_pub_from_priv_kem(&static_algo, &raw_kem_priv)?;
                     }
                     (raw_dsa_priv, raw_kem_pub)
                 };
@@ -1247,13 +1323,13 @@ impl NetworkProcessor {
                 tb.append_lp(&server_kem_pub); // #12
 
                 // Sign the full transcript (#1–#12) — the same builder.
-                server_sig = backend::pqc_sign(&config.pqc_dsa_algo, &raw_priv_dsa, tb.snapshot(), HANDSHAKE_CTX_IROH)?;
+                server_sig = backend::pqc_sign(&config.pqc_dsa_algo, &raw_priv_dsa, tb.snapshot(), handshake_ctx(config))?;
             }
 
             // Salt = SHA3-256(full transcript) via the SAME builder — no separate
             // digest path that could drift from the bound bytes.
             let salt = tb.finalize_salt();
-            let okm = backend::hkdf(&combined_ss, 88, &salt, "nk-auth-v3", "SHA3-256")?;
+            let okm = backend::hkdf(&combined_ss, 88, &salt, handshake_kdf_info(config), "SHA3-256")?;
             
             let keys = (
                 Zeroizing::new(okm[0..32].to_vec()),
@@ -1492,7 +1568,15 @@ impl NetworkProcessor {
         } else {
             ALPN_FILE
         };
-        let protocol = P2pProtocol(alpn);
+        // Offer the v4 handshake first and the v3 one as a fallback for old
+        // servers; the server picks. `--no-legacy-handshake` offers only v4.
+        let alpn_v4 = crate::network::handshake_alpn_v4(alpn)
+            .ok_or_else(|| CryptoError::Parameter("no v4 ALPN for this protocol".to_string()))?;
+        let offers: Vec<P2pProtocol> = if config.no_legacy_handshake {
+            vec![P2pProtocol(alpn_v4)]
+        } else {
+            vec![P2pProtocol(alpn_v4), P2pProtocol(alpn)]
+        };
 
         let res = tokio::select! {
             r = async {
@@ -1531,12 +1615,12 @@ impl NetworkProcessor {
                     Duration::from_secs(12),
                     Duration::from_secs(12),
                 ];
-                let stream = {
+                let (stream, selected) = {
                     let mut attempt = 1usize;
                     loop {
                         let res = tokio::time::timeout(
                             CONNECT_TIMEOUTS[attempt - 1],
-                            self.endpoint.connect(&remote_peer_addr, protocol),
+                            self.endpoint.connect_offering(&remote_peer_addr, &offers),
                         )
                         .await;
                         // Flatten timeout(Ok/Err) and the inner connect Result.
@@ -1582,6 +1666,18 @@ impl NetworkProcessor {
                 // backends that don't report them.
                 let conn_metrics = self.endpoint.last_connect_metrics();
                 let (mut reader, mut writer) = tokio::io::split(stream);
+                // The server's choice decides the handshake version (and with
+                // it the ephemeral KEM, signature context and KDF label).
+                let mut config = config.clone();
+                config.handshake_v4 = selected.0 == alpn_v4;
+                if config.handshake_v4 {
+                    config.pqc_kem_algo = crate::network::HANDSHAKE_V4_KEM.to_string();
+                }
+                eprintln!(
+                    "[nkct] handshake {} ({})",
+                    if config.handshake_v4 { "v4" } else { "v3 (legacy peer)" },
+                    String::from_utf8_lossy(selected.0)
+                );
 
                 let handshake_timeout = Duration::from_secs(config.handshake_timeout);
                 let handshake_result = tokio::time::timeout(handshake_timeout, async {
@@ -1590,10 +1686,11 @@ impl NetworkProcessor {
                     tb.append_raw(remote_peer_id.as_bytes()); // #2 server id
 
                     let kem_algo = config.pqc_kem_algo.clone();
+                    let (ecdh_curve, _) = handshake_ecdh(&config);
                     let (client_ecc_priv, client_ecc_pub, client_kem_priv, client_kem_pub) = {
                         let kem_algo_clone = kem_algo.clone();
                         tokio::task::spawn_blocking(move || {
-                            let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair("prime256v1")?;
+                            let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair(ecdh_curve)?;
                             let (kem_priv, kem_pub, _) = backend::pqc_keygen_kem(&kem_algo_clone)?;
                             Ok::<(Zeroizing<Vec<u8>>, Vec<u8>, Zeroizing<Vec<u8>>, Vec<u8>), CryptoError>((
                                 ecc_priv, ecc_pub, kem_priv, kem_pub,
@@ -1681,12 +1778,12 @@ impl NetworkProcessor {
 
                     // sig_I over the initiator transcript #1–#7 (if self-auth).
                     if let Some(raw_priv) = sign_priv {
-                        let sig = backend::pqc_sign(&config.pqc_dsa_algo, &raw_priv, tb.snapshot(), HANDSHAKE_CTX_IROH)?;
+                        let sig = backend::pqc_sign(&config.pqc_dsa_algo, &raw_priv, tb.snapshot(), handshake_ctx(&config))?;
                         CommonProcessor::write_vec(&mut writer, &sig).await?;
                     }
 
                     let server_ecc_pub = CommonProcessor::read_vec(&mut reader).await?;
-                    ensure_field_len("#8 responder P-256", server_ecc_pub.len(), Some(backend::P256_SPKI_DER_LEN))?;
+                    ensure_field_len("#8 responder ECDH", server_ecc_pub.len(), Some(handshake_ecdh(&config).1))?;
                     let kem_ct = CommonProcessor::read_vec(&mut reader).await?;
                     ensure_field_len("#9 ML-KEM ct", kem_ct.len(), backend::mlkem_ct_len(&config.pqc_kem_algo))?;
                     let mut server_auth_flag = [0u8; 1];
@@ -1715,7 +1812,15 @@ impl NetworkProcessor {
                         // when present; an enc-key pin (target_enc_fp) separately rejects a
                         // stripped/empty #12 via the fingerprint mismatch below.
                         if !server_kem_pub.is_empty() {
-                            ensure_field_len("#12 responder ML-KEM ek", server_kem_pub.len(), backend::mlkem_ek_len(&config.pqc_kem_algo))?;
+                            // v4: the static key may be any ML-KEM level (the
+                            // responder reads it from the key); v3: --kem-algo.
+                            let want = if config.handshake_v4 {
+                                backend::mlkem_algo_for_ek_len(server_kem_pub.len())
+                                    .and_then(backend::mlkem_ek_len)
+                            } else {
+                                backend::mlkem_ek_len(&config.pqc_kem_algo)
+                            };
+                            ensure_field_len("#12 responder ML-KEM ek", server_kem_pub.len(), want)?;
                         }
                         tb.append_lp(&server_kem_pub); // #12
 
@@ -1751,7 +1856,7 @@ impl NetworkProcessor {
 
                         // Verify sig_R over the full transcript (#1–#12) with the
                         // pin-checked #11 (server_dsa_pub).
-                        if !backend::pqc_verify(&config.pqc_dsa_algo, &server_dsa_pub, tb.snapshot(), &sig, HANDSHAKE_CTX_IROH)? {
+                        if !backend::pqc_verify(&config.pqc_dsa_algo, &server_dsa_pub, tb.snapshot(), &sig, handshake_ctx(&config))? {
                             return Err(CryptoError::SignatureVerification);
                         }
                         eprintln!("Server authenticated successfully (auth: {}).", config.pqc_dsa_algo);
@@ -1797,7 +1902,7 @@ impl NetworkProcessor {
                     // Salt = SHA3-256(full transcript) via the SAME builder — no
                     // separate digest path that could drift from the bound bytes.
                     let salt = tb.finalize_salt();
-                    let okm = backend::hkdf(&combined_ss, 88, &salt, "nk-auth-v3", "SHA3-256")?;
+                    let okm = backend::hkdf(&combined_ss, 88, &salt, handshake_kdf_info(&config), "SHA3-256")?;
 
                     let keys = (
                         Zeroizing::new(okm[0..32].to_vec()),
@@ -2381,6 +2486,102 @@ mod tests {
 
         assert!(client_res.is_ok(), "Client connection failed: {:?}", client_res.err());
         assert!(server_task.await.unwrap().is_ok(), "Server listening failed");
+    }
+
+    /// Run one mock file-receive handshake. `client_v4` registers the v4
+    /// ALPNs on the client (a new client); without it the client only has
+    /// the v3 ones, like a build from before v4. Returns (client ok, server ok).
+    async fn mock_handshake_versions(
+        client_v4: bool,
+        server_no_legacy: bool,
+        client_no_legacy: bool,
+    ) -> (bool, bool) {
+        let net = MockNetwork::new();
+        let server_id = P2pPeerId::new([1; 32]);
+        let client_id = P2pPeerId::new([2; 32]);
+        let all = vec![
+            P2pProtocol(crate::network::ALPN_FILE_V4),
+            P2pProtocol(ALPN_FILE),
+        ];
+        let server_ep = Arc::new(net.register(server_id, all.clone()));
+        let client_ep = Arc::new(net.register(
+            client_id,
+            if client_v4 { all } else { vec![P2pProtocol(ALPN_FILE)] },
+        ));
+
+        let mut server_config = CryptoConfig::default();
+        server_config.serve_chat = true;
+        server_config.allow_unauth = true;
+        server_config.handshake_timeout = 5;
+        server_config.no_legacy_handshake = server_no_legacy;
+
+        let mut client_config = CryptoConfig::default();
+        client_config.allow_unauth = true;
+        client_config.handshake_timeout = 5;
+        client_config.no_legacy_handshake = client_no_legacy;
+        let server_addr = server_ep.local_addr().await.unwrap();
+        client_config.connect_addr = Some(Ticket::new(server_addr, None, None).to_string());
+
+        let server_proc = NetworkProcessor::new(server_config, server_ep, Arc::new(TestIOProvider));
+        let client_proc = NetworkProcessor::new(client_config, client_ep, Arc::new(TestIOProvider));
+        let server_task = tokio::spawn(async move {
+            server_proc.run_listen_once_with_progress(|_| {}, |_| {}, None).await
+        });
+        let client_ok = client_proc.run_connect().await.is_ok();
+        let server_ok = matches!(
+            tokio::time::timeout(Duration::from_secs(10), server_task).await,
+            Ok(Ok(Ok(())))
+        );
+        (client_ok, server_ok)
+    }
+
+    /// A new client and a v4-only server agree on v4. The server refuses v3
+    /// and checks the initiator's ML-KEM key against ML-KEM-1024, so success
+    /// means both sides ran the v4 handshake with the 1024 ephemeral.
+    #[tokio::test]
+    async fn new_peers_negotiate_the_v4_handshake() {
+        assert_eq!(mock_handshake_versions(true, true, false).await, (true, true));
+        assert_eq!(mock_handshake_versions(true, false, true).await, (true, true));
+        assert_eq!(mock_handshake_versions(true, false, false).await, (true, true));
+    }
+
+    /// An old client (v3 ALPNs only) still gets through to a default server,
+    /// and is refused by one started with --no-legacy-handshake.
+    #[tokio::test]
+    async fn legacy_clients_fall_back_unless_the_server_refuses_v3() {
+        assert_eq!(mock_handshake_versions(false, false, false).await, (true, true));
+        let (client_ok, server_ok) = mock_handshake_versions(false, true, false).await;
+        assert!(!client_ok && !server_ok, "a v4-only server accepted a v3 handshake");
+    }
+
+    /// v4's classical half is P-384 on both backends: the SPKI length the
+    /// handshake checks is right, ECDH agrees, and a P-256/P-384 mix fails.
+    #[test]
+    fn v4_ecdh_is_p384() {
+        let mut c = CryptoConfig::default();
+        assert_eq!(handshake_ecdh(&c), ("prime256v1", backend::P256_SPKI_DER_LEN));
+        c.handshake_v4 = true;
+        let (curve, len) = handshake_ecdh(&c);
+        assert_eq!(curve, "secp384r1");
+        let (a_priv, a_pub) = backend::generate_ecc_key_pair(curve).unwrap();
+        let (b_priv, b_pub) = backend::generate_ecc_key_pair(curve).unwrap();
+        assert_eq!((a_pub.len(), b_pub.len()), (len, len));
+        let ab = backend::ecc_dh(&a_priv, &b_pub, None).unwrap();
+        assert_eq!(ab.len(), 48);
+        assert_eq!(*ab, *backend::ecc_dh(&b_priv, &a_pub, None).unwrap());
+        let (p_priv, p_pub) = backend::generate_ecc_key_pair("prime256v1").unwrap();
+        assert!(backend::ecc_dh(&a_priv, &p_pub, None).is_err());
+        assert!(backend::ecc_dh(&p_priv, &a_pub, None).is_err());
+    }
+
+    #[test]
+    fn v4_handshake_labels_differ_from_v3() {
+        let mut c = CryptoConfig::default();
+        assert_eq!((handshake_ctx(&c), handshake_kdf_info(&c)), (HANDSHAKE_CTX_IROH, "nk-auth-v3"));
+        c.handshake_v4 = true;
+        assert_eq!(handshake_ctx(&c), b"nkct-handshake-iroh-v2");
+        assert_eq!(handshake_kdf_info(&c), "nk-auth-v4");
+        assert_ne!(HANDSHAKE_CTX_IROH, HANDSHAKE_CTX_IROH_V4);
     }
 
     /// The ALPN dispatch is duplicated between `run_listen_loop` and the
