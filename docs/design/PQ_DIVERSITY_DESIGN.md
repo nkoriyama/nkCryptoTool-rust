@@ -241,8 +241,12 @@ okm  = HKDF-SHA3-256(ikm, salt, info = "<新ラベル>")
   連結し（80 B）、束縛は TLS 1.3 の transcript に頼る。P2P ハンドシェイク v4 の `ss_ecc ‖ kem_ss` は、曲線・KEM・連結順・
   共有秘密の長さがこれと一致し、束縛は transcript 全体（全 ek / ct / 公開鍵）の SHA3-256 を salt にすることで得ている。
   公開鍵の符号化（RFC は生の点、本ツールは SPKI DER）が違うので TLS と相互接続はしないが、構成は同じである。
-  RFC は「同様のハイブリッド化が他のプロトコルでも安全だと仮定してはならない」と注意するが、v4 は transcript 全体を
-  KDF と両側の署名に結び付けているので、この前提を満たす。ct を KDF に束縛していないのはファイル暗号化の strategy 3 だけで
+  **Section 6（Security Considerations）のトランスクリプト結合要件**: RFC は「安全性の分析は TLS 1.3 のメッセージ
+  transcript に決定的に依存しており、同様のハイブリッド化が他のプロトコルでも安全だと仮定してはならない」とする。
+  v4 はこの要件を自前で満たす。① salt = SHA3-256(transcript) で、transcript は両 NodeId・両側の ECDH 公開鍵（#3 / #8）・
+  ML-KEM ek（#4）・ct（#9）・フラグ・署名公開鍵・静的鍵（#12）をすべて含む。② 開始側は #1–#7、応答側は #1–#12 に
+  ML-DSA で署名し、相手はそれを検証してから鍵を使う。③ KDF ラベル（`nk-auth-v4`）と署名コンテキスト
+  （`nkct-handshake-iroh-v2`）を版ごとに分け、v3 の transcript と取り違えない。ct を KDF に束縛していないのはファイル暗号化の strategy 3 だけで
   （上記）、strategy 4 は対応済み、strategy 3 は次に形式を変えるときに直す。
 
 ### 3.2 P2P ハンドシェイク
