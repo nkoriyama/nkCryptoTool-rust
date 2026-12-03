@@ -13,6 +13,22 @@ use std::str::FromStr;
 // `crate::p2p::backend::iroh` once that module is introduced (step 3).
 // ---------------------------------------------------------------------------
 
+/// The experimental v4+HQC ALPNs this build serves: all six with the
+/// `experimental-hqc` feature, none without.
+fn experimental_hqc_protocols() -> Vec<crate::p2p::P2pProtocol> {
+    #[cfg(feature = "experimental-hqc")]
+    {
+        crate::network::HANDSHAKE_ALPN_HQC
+            .iter()
+            .map(|(_, h)| crate::p2p::P2pProtocol(h))
+            .collect()
+    }
+    #[cfg(not(feature = "experimental-hqc"))]
+    {
+        Vec::new()
+    }
+}
+
 fn peer_addr_from_iroh(addr: &iroh::EndpointAddr) -> crate::p2p::PeerAddr {
     // iroh 1.0 collapses relay URL + direct socket addrs into a single
     // `addrs: BTreeSet<TransportAddr>`; split them back out for `PeerAddr`.
@@ -642,12 +658,10 @@ impl IrohEndpoint {
         // v4 handshake ALPNs first: the accepting side picks the first of its
         // ALPNs that the client offered, so a new client (which offers v4 and
         // v3) gets v4 and an old one (v3 only) still gets v3.
-        #[allow(unused_mut)]
-        let mut alpns: Vec<Vec<u8>> = Vec::new();
         // Experimental v4+HQC variants first, so two experimental builds pick
         // them; everyone else never offers them and falls through to v4 / v3.
-        #[cfg(feature = "experimental-hqc")]
-        alpns.extend(crate::network::HANDSHAKE_ALPN_HQC.iter().map(|(_, h)| h.to_vec()));
+        let mut alpns: Vec<Vec<u8>> =
+            experimental_hqc_protocols().iter().map(|p| p.0.to_vec()).collect();
         alpns.extend([
             crate::network::ALPN_CHAT_V4.to_vec(),
             crate::network::ALPN_FILE_V4.to_vec(),
@@ -736,12 +750,7 @@ impl IrohEndpoint {
             .await
             .map_err(|e| CryptoError::Parameter(e.to_string()))?;
 
-        #[allow(unused_mut)]
-        let mut protocols: Vec<crate::p2p::P2pProtocol> = Vec::new();
-        #[cfg(feature = "experimental-hqc")]
-        protocols.extend(
-            crate::network::HANDSHAKE_ALPN_HQC.iter().map(|(_, h)| crate::p2p::P2pProtocol(h)),
-        );
+        let mut protocols: Vec<crate::p2p::P2pProtocol> = experimental_hqc_protocols();
         protocols.extend([
             crate::p2p::P2pProtocol(crate::network::ALPN_CHAT_V4),
             crate::p2p::P2pProtocol(crate::network::ALPN_FILE_V4),

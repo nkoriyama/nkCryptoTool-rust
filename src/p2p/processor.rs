@@ -1823,17 +1823,20 @@ impl NetworkProcessor {
         // servers; the server picks. `--no-legacy-handshake` offers only v4.
         let alpn_v4 = crate::network::handshake_alpn_v4(alpn)
             .ok_or_else(|| CryptoError::Parameter("no v4 ALPN for this protocol".to_string()))?;
-        #[allow(unused_mut)]
-        let mut offers: Vec<P2pProtocol> = if config.no_legacy_handshake {
+        let base_offers: Vec<P2pProtocol> = if config.no_legacy_handshake {
             vec![P2pProtocol(alpn_v4)]
         } else {
             vec![P2pProtocol(alpn_v4), P2pProtocol(alpn)]
         };
         // Experimental builds also offer v4+HQC, first.
         #[cfg(feature = "experimental-hqc")]
-        if let Some(h) = crate::network::handshake_alpn_hqc(alpn) {
-            offers.insert(0, P2pProtocol(h));
-        }
+        let offers: Vec<P2pProtocol> = crate::network::handshake_alpn_hqc(alpn)
+            .map(P2pProtocol)
+            .into_iter()
+            .chain(base_offers)
+            .collect();
+        #[cfg(not(feature = "experimental-hqc"))]
+        let offers = base_offers;
 
         let res = tokio::select! {
             r = async {
