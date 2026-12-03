@@ -1259,7 +1259,7 @@ root は一次文書のみ。ガイド・検証記録・実装済み設計文書
 * [`SPEC.md`](./SPEC.md): プロトコル仕様、PQC アルゴリズム詳細、ネットワーク (NKCT) プロトコル、DoS 防御設計、不変性 (invariants) 定義
 * [`SECURITY.md`](./SECURITY.md): セキュリティポリシー、脅威モデル、メモリ保護モデル、運用ベストプラクティス
 * [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md): 既知の制限事項
-* [`docs/guides/`](./docs/guides/): 運用ガイド（P2P ssh / チャット / 鍵ローテーション / [rsync 連携デプロイ](./docs/guides/RSYNC_DEPLOY_GUIDE.md) / Android ビルド / 再現ビルド）
+* [`docs/guides/`](./docs/guides/): 運用ガイド（P2P ssh / チャット / 鍵ローテーション / [耐量子の多様化への移行](./docs/guides/PQ_MIGRATION_GUIDE.md) / [rsync 連携デプロイ](./docs/guides/RSYNC_DEPLOY_GUIDE.md) / Android ビルド / 再現ビルド）
 * [`docs/security/`](./docs/security/): セキュリティ評価（[SECURITY_PROFILE.md](./docs/security/SECURITY_PROFILE.md) / GUI 版）
 * [`docs/reports/`](./docs/reports/): 実装後の検証レポート・比較・エビデンス
 * [`docs/design/`](./docs/design/): 実装済み設計文書のアーカイブ（現行仕様は root が正）
