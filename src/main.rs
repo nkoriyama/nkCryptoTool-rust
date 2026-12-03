@@ -347,6 +347,13 @@ struct Args {
     #[arg(long, help = "Disable Iroh relay (only direct connections)")]
     no_relay: bool,
 
+    /// P2P: speak only the v4 handshake (ML-KEM-1024 key exchange). A server
+    /// refuses peers that offer only the older v3 handshake (ML-KEM-768 or
+    /// --kem-algo); a client does not offer v3. Without it, new peers use v4
+    /// and fall back to v3 for peers from before it.
+    #[arg(long)]
+    no_legacy_handshake: bool,
+
     #[arg(long, help = "Custom Iroh relay URL")]
     relay_url: Option<String>,
 
@@ -1036,6 +1043,7 @@ async fn async_main() -> anyhow::Result<()> {
     }
     config.transport = args.transport;
     config.no_relay = args.no_relay;
+    config.no_legacy_handshake = args.no_legacy_handshake;
     config.relay_url = args.relay_url;
     config.discovery = args.discovery;
     config.passphrase = passphrase;

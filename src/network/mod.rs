@@ -56,6 +56,45 @@ pub const ALPN_SCP: &[u8] = b"nkct/scp/3";
 /// protocol — not part of the increment-3 flag-day bump.
 pub const ALPN_PAIRING: &[u8] = b"nkct/pairing/1";
 
+// Handshake v4 (PQ_DIVERSITY_DESIGN Phase 1 step 5a): the same protocols with
+// an ML-KEM-1024 ephemeral key exchange (CNSA 2.0 level) and their own
+// signature context / KDF label. Each v3 ALPN above gets a v4 twin. A client
+// offers both and the server picks (v4 first in its list), so new peers use
+// v4 and either side still talks to an old one; `--no-legacy-handshake`
+// drops v3. Nothing in the protocols after the handshake changes.
+pub const ALPN_CHAT_V4: &[u8] = b"nkct/chat/3";
+pub const ALPN_FILE_V4: &[u8] = b"nkct/file/4";
+pub const ALPN_SHELL_V4: &[u8] = b"nkct/shell/3";
+pub const ALPN_FWD_V4: &[u8] = b"nkct/fwd/3";
+pub const ALPN_SCP_V4: &[u8] = b"nkct/scp/4";
+pub const ALPN_PAIRING_V4: &[u8] = b"nkct/pairing/2";
+/// The ephemeral ML-KEM of the v4 handshake, whatever `--kem-algo` says.
+pub const HANDSHAKE_V4_KEM: &str = "ML-KEM-1024";
+
+/// `(v3 ALPN, v4 ALPN)` for every protocol that runs the handshake.
+pub const HANDSHAKE_ALPN_PAIRS: [(&[u8], &[u8]); 6] = [
+    (ALPN_CHAT, ALPN_CHAT_V4),
+    (ALPN_FILE, ALPN_FILE_V4),
+    (ALPN_SHELL, ALPN_SHELL_V4),
+    (ALPN_FWD, ALPN_FWD_V4),
+    (ALPN_SCP, ALPN_SCP_V4),
+    (ALPN_PAIRING, ALPN_PAIRING_V4),
+];
+
+/// Map a negotiated ALPN to `(its v3 name, is_v4)`, so the dispatch keeps
+/// comparing against the v3 constants. Other ALPNs pass through as v3.
+pub fn handshake_alpn_base(alpn: &[u8]) -> (&[u8], bool) {
+    match HANDSHAKE_ALPN_PAIRS.iter().find(|(_, v4)| *v4 == alpn) {
+        Some((v3, _)) => (v3, true),
+        None => (alpn, false),
+    }
+}
+
+/// The v4 twin of a v3 handshake ALPN.
+pub fn handshake_alpn_v4(v3: &[u8]) -> Option<&'static [u8]> {
+    HANDSHAKE_ALPN_PAIRS.iter().find(|(a, _)| *a == v3).map(|(_, v4)| *v4)
+}
+
 /// MLS group chat ALPN (P4). Each accepted stream under this protocol
 /// carries exactly one length-prefixed `mls_rs::MlsMessage` per the
 /// [`crate::group::transport`] framing helpers — Welcome / Commit /
@@ -1504,6 +1543,24 @@ mod tests {
         // subsystems), so they are intentionally NOT bumped by this flag-day.
         assert_eq!(ALPN_MLS, b"nkct/mls/1", "MLS ALPN is intentionally unbumped");
         assert_eq!(ALPN_INBOX, b"nkct/inbox/1", "inbox ALPN is intentionally unbumped");
+    }
+
+    #[test]
+    fn handshake_v4_alpns_pair_with_their_v3_names() {
+        let v4 = [ALPN_CHAT_V4, ALPN_FILE_V4, ALPN_SHELL_V4, ALPN_FWD_V4, ALPN_SCP_V4, ALPN_PAIRING_V4];
+        assert_eq!(
+            v4.map(|a| std::str::from_utf8(a).unwrap()),
+            ["nkct/chat/3", "nkct/file/4", "nkct/shell/3", "nkct/fwd/3", "nkct/scp/4", "nkct/pairing/2"]
+        );
+        for (v3, v4) in HANDSHAKE_ALPN_PAIRS {
+            assert_ne!(v3, v4);
+            assert_eq!(handshake_alpn_base(v4), (v3, true));
+            assert_eq!(handshake_alpn_base(v3), (v3, false));
+            assert_eq!(handshake_alpn_v4(v3), Some(v4));
+        }
+        assert_eq!(handshake_alpn_base(ALPN_MLS), (ALPN_MLS, false));
+        assert_eq!(handshake_alpn_v4(ALPN_MLS), None);
+        assert_eq!(HANDSHAKE_V4_KEM, "ML-KEM-1024");
     }
 
     /// [`CHAT_ACTIVE`] is the sole arbiter of the one stdin/stdout a chat
