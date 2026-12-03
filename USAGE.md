@@ -132,10 +132,10 @@ nkct --keyring-cmd accept-migration --keybundle-handle alice \
 - 声明は keyring に**今** pin されている指紋に対して検証する。声明と束は改ざんされて
   いない限り、どの経路で届いてもよい。
 - 付け替えは一度だけ通る。同じ声明をもう一度流しても、pin がもう旧い指紋ではないので拒否される。
-- P2P の認証・ペアリング・`--copy-bundle` はまだ v1（ML-DSA-65）のまま。
-  `authorize` で与えた権限も旧い指紋に付いたままで、付け替えでは動かない。付け替えた相手の
-  権限を `authorize` / `revoke` するときは、`--keybundle-handle` ではなく旧い指紋を
-  `--recipient-fingerprint` で渡す（handle で指定すると拒否される）。
+- `authorize` で与えた権限は旧い指紋に付いたままで、付け替えでは動かない。付け替えた相手に
+  `--keybundle-handle` で `authorize` / `revoke` すると、複合 ID の指紋が対象になる（相手が `--tri-id` で
+  v4 接続するとき用。§5.0）。旧い ML-DSA の指紋への権限は別なので、要らなければ
+  `--recipient-fingerprint` で `revoke` する。
 
 ### 送信者側（暗号化）
 ```bash
@@ -355,7 +355,7 @@ nkct --mode pqc --connect <ticket> --tri-id
   （旧い v1 の ticket の相手には ML-DSA の ID、v2 の ticket の相手には複合 ID）。
 - **権限**: keyring の `authorize` / `revoke` は、v2 の束で登録した相手なら `--keybundle-handle` で指定できる
   （複合 ID の指紋が対象になる）。同じ相手が ML-DSA の ID でも接続するなら、その指紋への権限は別に与える。
-- ペアリング（`--serve-pairing` / `--copy-bundle`）は、まだ ML-DSA の ID を使う。
+- ペアリング（`--serve-pairing` / `--copy-bundle`）も `--tri-id` で複合 ID を使える（§7）。
 
 ### サーバ（シェルを提供する側）
 ```bash
@@ -454,6 +454,11 @@ nkct --serve-pairing --mode pqc \
 #   → ワンタイムトークン・ticket・server 指紋を印字。1 クライアント登録して終了
 ```
 - **ワンタイムトークンをクライアントへ out-of-band（口頭等）で渡す**（ticket と一緒に）。
+- **複合 ID でのペアリング**: サーバ・クライアントの両方に `--tri-id` を付けると、v4 ハンドシェイク
+  （`nkct/pairing/2`）で複合 ID どうしが認証し、クライアントは自分の複合 ID の **v2 の束**を送る。
+  サーバは、接続時に認証した ID と束の持ち主が一致することを確かめて登録する（複合 ID の指紋で認可）。
+  クライアント側は、keyring の複合 ID と暗号化鍵が同じ `--keybundle-handle` に入っている必要がある。
+  サーバが旧版（v3 しか話さない）なら `--tri-id` なしで ML-DSA の ID でペアリングする。
 - 認可（grants）も KeyBundle 実体も **`<key-dir>/keyring.db`（redb, 0600）** に書かれる。
   `--pairing-grant` は**必須**（least privilege: 既定値はなく、付与するサービスを明示する。
   例 `--pairing-grant scp` なら scp のみ）。
