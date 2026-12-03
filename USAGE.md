@@ -266,6 +266,22 @@ nkct --keyring-cmd import-my-key --user-privkey keys/private_sign_pqc.key
 nkct --mode pqc --sign --signature doc.sig doc.txt
 ```
 
+### 3.2 3 鍵の複合 ID で署名する（NKCS v3）
+
+`--sig-version 3` を付けると、keyring の複合 ID（§1.1 の `gen-my-key --key-algo tri-id`）で署名する。
+Ed25519・ML-DSA-87・SLH-DSA の 3 つで署名し、検証では **3 つすべてが通らないと受け付けない**。
+どれか 1 つの方式が破られても、署名は偽造できない。`--mode` は要らない。
+
+```bash
+nkct --sign --sig-version 3 --keybundle-handle alice --signature doc.sig doc.txt
+#   → 署名者の複合 ID の指紋を表示（v2 の束を出したときと同じ値）
+```
+
+- 署名ファイルは約 15 KB（v2 は約 3.3 KB）。ほとんどが SLH-DSA の署名である。
+- ファイルは一度だけ読んで SHA3-512 を取る（v2 はファイル全体をメモリに載せていた）。
+- 署名ファイルには署名者の公開鍵が入っているので、検証側は鍵ファイルを持たなくてよい。
+  その代わり、検証では**信頼する署名者を必ず指定する**（§4）。
+
 ---
 
 ## 4. 検証 — 署名が本物か確かめる
@@ -284,6 +300,18 @@ nkct --mode pqc --verify \
 ```
 - 検証は raw `--signing-pubkey` を直接受け取る（署名鍵は自己認証的なので KeyBundle 化しない）。
   その鍵が本物かは**指紋の out-of-band 確認**で担保する。
+
+**v3 の署名（§3.2）** は、署名ファイルから自動で判別する。信頼する署名者を、複合 ID の指紋か
+keyring の連絡先で指定する。どちらもなければ検証しない（署名ファイルに入っている鍵と
+一致するだけでは、誰の署名かを何も証明しないため）。
+
+```bash
+nkct --verify --signature doc.sig --signer-fingerprint <64-hex> doc.txt
+nkct --verify --signature doc.sig --signer alice doc.txt     # keyring の連絡先
+```
+
+- `--signer` に使えるのは、v2 の束で登録したか、移行声明（§1.1）で付け替えた連絡先だけ。
+  v1（ML-DSA）の指紋で登録した連絡先を指定すると、そう案内して止まる。
 
 ---
 

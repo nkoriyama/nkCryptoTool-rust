@@ -18,6 +18,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **ファイル署名 NKCS v3: 3 鍵の複合 ID で署名できるようにした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 4 段目）。
+  `--sign --sig-version 3` は keyring の複合 ID で、Ed25519・ML-DSA-87・SLH-DSA の 3 つの署名を付ける。
+  `--verify` は署名ファイルから v3 を判別し、3 つすべての検証を求める。署名者の公開鍵は署名ファイルに入れ、
+  検証側は `--signer-fingerprint` か `--signer <keyring の連絡先>` で信頼する署名者を必ず指定する。
+  ファイルは一度読むだけで SHA3-512 を取る。v1 / v2 の署名の作成と検証は変わらない。使い方は [USAGE §3.2・§4](./USAGE.md)。
 - **実験: `--mode multi`（P-256 + ML-KEM + HQC-192 のファイル暗号化、strategy 4）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) §3.3）。
   feature `experimental-hqc` を付けたビルドだけで使える。3 つの KEM の共有秘密をまとめて鍵を導出し、
   KDF の salt をヘッダ全体の SHA3-256 にして、すべての暗号文を鍵導出に結び付けた。どれか 1 つの方式が
