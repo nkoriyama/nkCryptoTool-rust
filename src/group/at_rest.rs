@@ -2,9 +2,21 @@
 //!
 //! The MLS sqlite database (`groups.db`) is encrypted by SQLCipher 4
 //! (AES-256-CBC + HMAC-SHA512) using a 256-bit **data encryption key**
-//! (DEK). This module wraps that DEK with a **hybrid X25519 + ML-KEM-768
-//! X-Wing KEM** so the on-disk material is protected by both classical
-//! and post-quantum hardness.
+//! (DEK). This module wraps that DEK with a **hybrid X25519 + ML-KEM-1024
+//! KEM** (X25519 + ML-KEM-768 X-Wing before PQ diversity Phase 3b) so the
+//! on-disk material is protected by both classical and post-quantum
+//! hardness.
+//!
+//! ## ML-KEM-768 → ML-KEM-1024 (Phase 3b)
+//!
+//! Opening a DB upgrades a v1 `at-rest.key` (one ML-KEM-768 pair) to v2: a
+//! fresh ML-KEM-1024 pair becomes the sealing key and the 768 pair is kept,
+//! because other DBs may share the key file and still hold KEKs sealed under
+//! it. The DB's KEK is then re-sealed under the 1024 pair (suite `0x03`)
+//! with the **same DEK**, so the DB itself is not re-encrypted. Each DB
+//! sharing the key file is re-wrapped when it is next opened. The upgrade
+//! runs under a lock on the key file so concurrent opens agree on one new
+//! pair. Builds before Phase 3b cannot read a v2 key file.
 //!
 //! ## Why
 //!
@@ -23,7 +35,7 @@
 //!     │
 //!     │  PBKDF2-HMAC-SHA512 (256 000 iters) + AES-256-GCM
 //!     ▼
-//!   at-rest hybrid SK (X25519 SK || ML-KEM-768 DK)    ← `at-rest.key` file
+//!   at-rest hybrid SK (X25519 SK || ML-KEM-1024 DK)   ← `at-rest.key` file
 //!     │
 //!     │  X-Wing hpke_open against the KEK file
 //!     ▼
@@ -54,12 +66,15 @@
 //! ```text
 //!   offset size  field
 //!     0    8     magic = b"NKCT-AR1"
-//!     8    1     version = 0x01
+//!     8    1     version = 0x01 (ML-KEM-768) / 0x02 (ML-KEM-1024)
 //!     9    1     KDF id  = 0x01 (PBKDF2-HMAC-SHA512)
 //!    10    4     iterations (u32 BE) — default 256_000
 //!    14   16     salt
 //!    30   12     AEAD nonce
-//!    42    N     AES-256-GCM ciphertext of (hybrid_sk(2432) || hybrid_pk(1216))
+//!    42    N     AES-256-GCM ciphertext of
+//!                  v1: hybrid768_sk(2432) || hybrid768_pk(1216)
+//!                  v2: hybrid1024_sk(3200) || hybrid1024_pk(1600)
+//!                      [|| hybrid768_sk(2432) || hybrid768_pk(1216)]
 //!  42+N   16     AEAD tag
 //! ```
 //!
@@ -73,7 +88,8 @@
 //!   offset size  field
 //!     0    8     magic = b"NKCT-KEK"
 //!     8    1     version = 0x01
-//!     9    1     suite  = 0x01 (X-Wing X25519+ML-KEM-768)
+//!     9    1     suite  = 0x01 (X-Wing, AES-128) / 0x02 (X-Wing, AES-256)
+//!                         / 0x03 (X25519+ML-KEM-1024, AES-256; current)
 //!    10    …     MLS-codec encoded HpkeCiphertext { kem_output, ciphertext }
 //! ```
 //!
@@ -95,7 +111,8 @@ use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 use crate::group::crypto_adapter::{
-    build_at_rest_suite, build_at_rest_suite_legacy, HybridCipherSuiteProvider, HybridSuite,
+    build_at_rest_suite, build_at_rest_suite_1024, build_at_rest_suite_legacy,
+    HybridCipherSuiteProvider, HybridSuite,
 };
 use crate::group::rollback;
 use crate::group::storage::GroupStorage;
@@ -106,7 +123,13 @@ use crate::group::types::GroupError;
 // -----------------------------------------------------------------------------
 
 const ATREST_MAGIC: [u8; 8] = *b"NKCT-AR1";
-const ATREST_VERSION: u8 = 0x01;
+/// Envelope v1: the payload is one X25519 + ML-KEM-768 keypair.
+const ATREST_VERSION_V1: u8 = 0x01;
+/// Envelope v2 (PQ diversity Phase 3b): the payload is an X25519 +
+/// ML-KEM-1024 keypair, optionally followed by the X25519 + ML-KEM-768
+/// keypair it replaced. The old pair stays so KEKs that other DBs sharing
+/// this `at-rest.key` still hold (suite `0x01`/`0x02`) keep opening; each
+/// such DB re-seals its KEK under the 1024 key when it is next opened.
 const ATREST_KDF_PBKDF2_SHA512: u8 = 0x01;
 /// PBKDF2 iterations. Matches SQLCipher 4's own default so the user's
 /// passphrase enjoys the same brute-force resistance at both layers.
@@ -125,10 +148,16 @@ const ATREST_HEADER_LEN: usize =
     8 /* magic */ + 1 /* version */ + 1 /* kdf id */ + 4 /* iters */ + ATREST_SALT_LEN + ATREST_NONCE_LEN;
 const ATREST_AEAD_KEY_LEN: usize = 32;
 
+const ATREST_VERSION_V2: u8 = 0x02;
+
 /// Hybrid SK length: X25519 (32 B) || ML-KEM-768 decapsulation key (2400 B).
 const HYBRID_SK_LEN: usize = 32 + 2400;
 /// Hybrid PK length: X25519 (32 B) || ML-KEM-768 encapsulation key (1184 B).
 const HYBRID_PK_LEN: usize = 32 + 1184;
+/// X25519 (32 B) || ML-KEM-1024 decapsulation key (3168 B).
+const HYBRID1024_SK_LEN: usize = 32 + 3168;
+/// X25519 (32 B) || ML-KEM-1024 encapsulation key (1568 B).
+const HYBRID1024_PK_LEN: usize = 32 + 1568;
 
 // -----------------------------------------------------------------------------
 // KEK file constants
@@ -149,10 +178,14 @@ const KEK_VERSION_BOUND: u8 = 0x02;
 /// (the `0xF101` MLS suite's parameters). Still readable; rewritten as
 /// [`KEK_SUITE_XWING_AES256`] on the next rekey.
 const KEK_SUITE_XWING: u8 = 0x01;
-/// Current KEK suite: X-Wing KEM with an HKDF-SHA512 / AES-256-GCM HPKE
-/// (`0xF102`). The AES-256 AEAD removes the Grover halving concern on the
-/// key that wraps the DEK, making the at-rest layer PQ-safe end to end.
+/// X-Wing KEM with an HKDF-SHA512 / AES-256-GCM HPKE (`0xF102`). The
+/// AES-256 AEAD removes the Grover halving concern on the key that wraps
+/// the DEK. Still readable; re-sealed as [`KEK_SUITE_MLKEM1024_AES256`] on
+/// the next open.
 const KEK_SUITE_XWING_AES256: u8 = 0x02;
+/// Current KEK suite (PQ diversity Phase 3b): X25519 + ML-KEM-1024 with an
+/// HKDF-SHA512 / AES-256-GCM HPKE (`0xF104`).
+const KEK_SUITE_MLKEM1024_AES256: u8 = 0x03;
 /// Anti-rollback KEK version: HPKE `info` is `bound_info(binding) ||
 /// counter(u64 BE)`, where `counter` is the per-DB monotonic rollback
 /// counter (see [`crate::group::rollback`]). A KEK sealed under counter `c`
@@ -181,8 +214,14 @@ pub const DEK_LEN: usize = 32;
 /// and reloaded on every CLI invocation via
 /// [`load_encrypted`](Self::load_encrypted).
 pub struct AtRestKey {
+    /// The key new KEKs are sealed under: ML-KEM-1024 for a v2 key,
+    /// ML-KEM-768 for a v1 key that has not been upgraded yet.
     sk: HpkeSecretKey,
     pk: HpkePublicKey,
+    /// Whether `sk`/`pk` is the ML-KEM-1024 pair.
+    is_1024: bool,
+    /// The ML-KEM-768 pair a v2 key replaced, kept to open older KEKs.
+    legacy: Option<(HpkeSecretKey, HpkePublicKey)>,
 }
 
 impl std::fmt::Debug for AtRestKey {
@@ -198,18 +237,51 @@ impl std::fmt::Debug for AtRestKey {
 }
 
 impl AtRestKey {
-    /// Generate a fresh hybrid keypair via the same X-Wing KEM the MLS
-    /// protocol layer uses. (The KEM is identical across at-rest suite
-    /// versions, so the keypair is valid for both AES-128 and AES-256
-    /// KEKs.)
+    /// Generate a fresh X25519 + ML-KEM-1024 keypair (envelope v2).
     pub fn generate() -> Result<Self, GroupError> {
-        let suite = at_rest_suite()?;
-        let (sk, pk) = suite
+        let (sk, pk) = at_rest_suite_1024()?
             .kem_generate()
             .map_err(|e| GroupError::Backend(format!("at-rest kem_generate: {e}")))?;
-        debug_assert_eq!(sk.as_ref().len(), HYBRID_SK_LEN);
-        debug_assert_eq!(pk.as_ref().len(), HYBRID_PK_LEN);
-        Ok(Self { sk, pk })
+        debug_assert_eq!(sk.as_ref().len(), HYBRID1024_SK_LEN);
+        debug_assert_eq!(pk.as_ref().len(), HYBRID1024_PK_LEN);
+        Ok(Self { sk, pk, is_1024: true, legacy: None })
+    }
+
+    /// Generate a v1 (X25519 + ML-KEM-768) keypair, as builds before Phase
+    /// 3b did. Tests only: it stands in for an existing `at-rest.key`.
+    #[cfg(test)]
+    pub(crate) fn generate_v1() -> Result<Self, GroupError> {
+        let (sk, pk) = at_rest_suite()?
+            .kem_generate()
+            .map_err(|e| GroupError::Backend(format!("at-rest kem_generate: {e}")))?;
+        Ok(Self { sk, pk, is_1024: false, legacy: None })
+    }
+
+    /// Whether new KEKs are sealed under ML-KEM-1024 (a v2 key).
+    pub fn is_mlkem1024(&self) -> bool {
+        self.is_1024
+    }
+
+    /// A v1 key upgraded to v2: a fresh ML-KEM-1024 pair becomes the
+    /// sealing key and the ML-KEM-768 pair is kept to open older KEKs. A v2
+    /// key is returned unchanged. The new pair is random, not derived from
+    /// the old one: a break of ML-KEM-768 must not reveal it.
+    pub fn upgraded(self) -> Result<Self, GroupError> {
+        if self.is_1024 {
+            return Ok(self);
+        }
+        let mut new = Self::generate()?;
+        new.legacy = Some((self.sk, self.pk));
+        Ok(new)
+    }
+
+    /// The ML-KEM-768 pair (for suite `0x01`/`0x02` KEKs), if this key has one.
+    fn mlkem768_pair(&self) -> Option<(&HpkeSecretKey, &HpkePublicKey)> {
+        if self.is_1024 {
+            self.legacy.as_ref().map(|(s, p)| (s, p))
+        } else {
+            Some((&self.sk, &self.pk))
+        }
     }
 
     /// Save this keypair to `path`, encrypted with `passphrase`. Existing
@@ -220,13 +292,19 @@ impl AtRestKey {
         path: &Path,
         passphrase: &str,
     ) -> Result<(), GroupError> {
-        if self.sk.as_ref().len() != HYBRID_SK_LEN || self.pk.as_ref().len() != HYBRID_PK_LEN {
+        let (sk_len, pk_len) = if self.is_1024 {
+            (HYBRID1024_SK_LEN, HYBRID1024_PK_LEN)
+        } else {
+            (HYBRID_SK_LEN, HYBRID_PK_LEN)
+        };
+        let legacy_ok = self.legacy.as_ref().is_none_or(|(s, p)| {
+            self.is_1024 && s.as_ref().len() == HYBRID_SK_LEN && p.as_ref().len() == HYBRID_PK_LEN
+        });
+        if self.sk.as_ref().len() != sk_len || self.pk.as_ref().len() != pk_len || !legacy_ok {
             return Err(GroupError::Backend(format!(
-                "hybrid key size mismatch: sk={} pk={} (expected {} / {})",
+                "hybrid key size mismatch: sk={} pk={} (expected {sk_len} / {pk_len})",
                 self.sk.as_ref().len(),
                 self.pk.as_ref().len(),
-                HYBRID_SK_LEN,
-                HYBRID_PK_LEN,
             )));
         }
 
@@ -237,7 +315,7 @@ impl AtRestKey {
 
         let mut header = Vec::with_capacity(ATREST_HEADER_LEN);
         header.extend_from_slice(&ATREST_MAGIC);
-        header.push(ATREST_VERSION);
+        header.push(if self.is_1024 { ATREST_VERSION_V2 } else { ATREST_VERSION_V1 });
         header.push(ATREST_KDF_PBKDF2_SHA512);
         header.extend_from_slice(&ATREST_KDF_ITERATIONS.to_be_bytes());
         header.extend_from_slice(&salt);
@@ -246,10 +324,15 @@ impl AtRestKey {
 
         let key = derive_aead_key(passphrase, &salt, ATREST_KDF_ITERATIONS)?;
 
-        let mut plaintext =
-            Zeroizing::new(Vec::with_capacity(HYBRID_SK_LEN + HYBRID_PK_LEN));
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(
+            sk_len + pk_len + HYBRID_SK_LEN + HYBRID_PK_LEN,
+        ));
         plaintext.extend_from_slice(self.sk.as_ref());
         plaintext.extend_from_slice(self.pk.as_ref());
+        if let Some((lsk, lpk)) = &self.legacy {
+            plaintext.extend_from_slice(lsk.as_ref());
+            plaintext.extend_from_slice(lpk.as_ref());
+        }
 
         let (ciphertext, tag) = aes256gcm_encrypt(&key, &nonce, &header, &plaintext)?;
 
@@ -280,10 +363,10 @@ impl AtRestKey {
         if bytes[0..8] != ATREST_MAGIC {
             return Err(GroupError::Storage("at-rest file: bad magic".into()));
         }
-        if bytes[8] != ATREST_VERSION {
+        let version = bytes[8];
+        if version != ATREST_VERSION_V1 && version != ATREST_VERSION_V2 {
             return Err(GroupError::Storage(format!(
-                "at-rest file: unsupported version {:#x}",
-                bytes[8]
+                "at-rest file: unsupported version {version:#x}"
             )));
         }
         if bytes[9] != ATREST_KDF_PBKDF2_SHA512 {
@@ -313,20 +396,28 @@ impl AtRestKey {
         let key = derive_aead_key(passphrase, &salt, iters)?;
         let plaintext = aes256gcm_decrypt(&key, &nonce, header, ciphertext, tag)?;
 
-        if plaintext.len() != HYBRID_SK_LEN + HYBRID_PK_LEN {
-            return Err(GroupError::Storage(format!(
-                "at-rest payload size mismatch: {} (expected {})",
-                plaintext.len(),
-                HYBRID_SK_LEN + HYBRID_PK_LEN
-            )));
+        let pair = |at: usize, sk_len: usize, pk_len: usize| {
+            (
+                HpkeSecretKey::from(plaintext[at..at + sk_len].to_vec()),
+                HpkePublicKey::from(plaintext[at + sk_len..at + sk_len + pk_len].to_vec()),
+            )
+        };
+        let v1_len = HYBRID_SK_LEN + HYBRID_PK_LEN;
+        let v2_len = HYBRID1024_SK_LEN + HYBRID1024_PK_LEN;
+        match (version, plaintext.len()) {
+            (ATREST_VERSION_V1, n) if n == v1_len => {
+                let (sk, pk) = pair(0, HYBRID_SK_LEN, HYBRID_PK_LEN);
+                Ok(Self { sk, pk, is_1024: false, legacy: None })
+            }
+            (ATREST_VERSION_V2, n) if n == v2_len || n == v2_len + v1_len => {
+                let (sk, pk) = pair(0, HYBRID1024_SK_LEN, HYBRID1024_PK_LEN);
+                let legacy = (n > v2_len).then(|| pair(v2_len, HYBRID_SK_LEN, HYBRID_PK_LEN));
+                Ok(Self { sk, pk, is_1024: true, legacy })
+            }
+            (_, n) => Err(GroupError::Storage(format!(
+                "at-rest payload size mismatch: {n} bytes for envelope version {version:#x}"
+            ))),
         }
-
-        let sk_bytes = plaintext[..HYBRID_SK_LEN].to_vec();
-        let pk_bytes = plaintext[HYBRID_SK_LEN..].to_vec();
-        Ok(Self {
-            sk: HpkeSecretKey::from(sk_bytes),
-            pk: HpkePublicKey::from(pk_bytes),
-        })
     }
 
     /// Encapsulate a fresh 256-bit DEK against this key's public half
@@ -349,12 +440,28 @@ impl AtRestKey {
     ) -> Result<(Vec<u8>, Zeroizing<[u8; DEK_LEN]>), GroupError> {
         let mut dek = Zeroizing::new([0u8; DEK_LEN]);
         OsRng.fill_bytes(dek.as_mut_slice());
+        let kek = self.seal_dek(&dek, binding, counter)?;
+        Ok((kek, dek))
+    }
 
+    /// Seal an existing `dek` into KEK file bytes (see [`encapsulate_dek`]).
+    /// Used directly to re-wrap a DB's DEK under the ML-KEM-1024 key
+    /// without re-encrypting the DB.
+    pub(crate) fn seal_dek(
+        &self,
+        dek: &[u8; DEK_LEN],
+        binding: &[u8],
+        counter: Option<u64>,
+    ) -> Result<Vec<u8>, GroupError> {
         let (version, info) = match counter {
             None => (KEK_VERSION_BOUND, bound_info(binding)),
             Some(c) => (KEK_VERSION_COUNTER_BOUND, counter_bound_info(binding, c)),
         };
-        let suite = at_rest_suite()?;
+        let (suite, suite_byte) = if self.is_1024 {
+            (at_rest_suite_1024()?, KEK_SUITE_MLKEM1024_AES256)
+        } else {
+            (at_rest_suite()?, KEK_SUITE_XWING_AES256)
+        };
         let hpke_ct = suite
             .hpke_seal(&self.pk, &info, None, dek.as_ref())
             .map_err(|e| GroupError::Backend(format!("at-rest hpke_seal: {e}")))?;
@@ -365,10 +472,10 @@ impl AtRestKey {
         let mut bytes = Vec::with_capacity(KEK_HEADER_LEN + inner.len());
         bytes.extend_from_slice(&KEK_MAGIC);
         bytes.push(version);
-        bytes.push(KEK_SUITE_XWING_AES256);
+        bytes.push(suite_byte);
         bytes.extend_from_slice(&inner);
 
-        Ok((bytes, dek))
+        Ok(bytes)
     }
 
     /// Decapsulate a previously-saved KEK file into the 256-bit DEK.
@@ -435,13 +542,31 @@ impl AtRestKey {
                 )))
             }
         };
-        // The suite byte selects the HPKE crypto used to seal this KEK.
-        // Legacy `0x01` KEKs (AES-128) stay readable; new KEKs are `0x02`
-        // (AES-256). The KEM is identical across both, so `self`'s keypair
-        // opens either.
-        let suite = match kek_bytes[9] {
-            KEK_SUITE_XWING => at_rest_suite_legacy()?,
-            KEK_SUITE_XWING_AES256 => at_rest_suite()?,
+        // The suite byte selects the KEM and the HPKE crypto used to seal
+        // this KEK, and so which of our keypairs opens it: `0x01` (AES-128)
+        // and `0x02` (AES-256) use the ML-KEM-768 pair, `0x03` the
+        // ML-KEM-1024 pair.
+        let missing = |what: &str| {
+            GroupError::Storage(format!(
+                "KEK is sealed under an {what} at-rest key, which this at-rest.key does not hold"
+            ))
+        };
+        let (suite, sk, pk) = match kek_bytes[9] {
+            KEK_SUITE_XWING | KEK_SUITE_XWING_AES256 => {
+                let (sk, pk) = self.mlkem768_pair().ok_or_else(|| missing("ML-KEM-768"))?;
+                let suite = if kek_bytes[9] == KEK_SUITE_XWING {
+                    at_rest_suite_legacy()?
+                } else {
+                    at_rest_suite()?
+                };
+                (suite, sk, pk)
+            }
+            KEK_SUITE_MLKEM1024_AES256 => {
+                if !self.is_1024 {
+                    return Err(missing("ML-KEM-1024"));
+                }
+                (at_rest_suite_1024()?, &self.sk, &self.pk)
+            }
             other => {
                 return Err(GroupError::Storage(format!(
                     "KEK file: unsupported suite {other:#x}"
@@ -466,7 +591,7 @@ impl AtRestKey {
         // than lingering in a freed allocation.
         let plaintext = Zeroizing::new(
             suite
-                .hpke_open(&hpke_ct, &self.sk, &self.pk, &info, None)
+                .hpke_open(&hpke_ct, sk, pk, &info, None)
                 .map_err(|e| {
                     GroupError::Backend(format!(
                         "at-rest hpke_open (wrong key, tampered KEK, or wrong info?): {e}"
@@ -621,9 +746,10 @@ pub(crate) fn resolve_dek_with(
         }
     }
 
-    // 1. Load or generate the at-rest hybrid keypair.
+    // 1. Load or generate the at-rest hybrid keypair. A v1 (ML-KEM-768)
+    //    key is upgraded to v2 here (PQ diversity Phase 3b).
     let at_rest_key = if paths.key.exists() {
-        AtRestKey::load_encrypted(&paths.key, passphrase.as_str())?
+        load_key_upgrading(&paths.key, passphrase.as_str())?
     } else {
         let k = AtRestKey::generate()?;
         k.save_encrypted(&paths.key, passphrase.as_str())?;
@@ -635,7 +761,9 @@ pub(crate) fn resolve_dek_with(
     //    counter is in play.
     let binding = db_binding(&paths.db);
     let dek = if paths.kek.exists() {
-        resolve_kek_to_dek(paths, &at_rest_key, &binding, counter)?
+        let dek = resolve_kek_to_dek(paths, &at_rest_key, &binding, counter)?;
+        rewrap_kek_to_mlkem1024(paths, &at_rest_key, &binding, counter, &dek)?;
+        dek
     } else {
         // First use: seal the KEK under the counter's *current* value
         // (0 if never advanced — there is no earlier state to roll back to
@@ -759,6 +887,70 @@ fn resolve_kek_to_dek(
     ))
 }
 
+/// Load `at-rest.key`, upgrading a v1 (ML-KEM-768) key to v2 in place: a
+/// fresh ML-KEM-1024 pair becomes the sealing key and the 768 pair is kept
+/// for the KEKs still sealed under it (other DBs may share this file).
+///
+/// Two processes may open DBs sharing one key file at the same time. Each
+/// would generate a *different* 1024 pair, and the loser's KEK, re-sealed
+/// under a pair that is then overwritten, would be lost. So the upgrade
+/// holds an exclusive lock on the key file and re-reads it by path under
+/// the lock: the second process then finds the v2 file the first wrote.
+/// (The new file replaces the old by rename, and a waiter re-reads by path,
+/// so locking the old inode is enough.)
+fn load_key_upgrading(path: &Path, passphrase: &str) -> Result<AtRestKey, GroupError> {
+    let key = AtRestKey::load_encrypted(path, passphrase)?;
+    if key.is_mlkem1024() {
+        return Ok(key);
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| GroupError::Storage(format!("at-rest open {path:?} to lock: {e}")))?;
+    file.lock()
+        .map_err(|e| GroupError::Storage(format!("at-rest lock {path:?}: {e}")))?;
+    let key = AtRestKey::load_encrypted(path, passphrase)?;
+    if key.is_mlkem1024() {
+        return Ok(key);
+    }
+    let upgraded = key.upgraded()?;
+    upgraded.save_encrypted(path, passphrase)?;
+    drop(file);
+    Ok(upgraded)
+}
+
+/// Re-seal this DB's DEK under the ML-KEM-1024 key when its live KEK is
+/// still sealed under ML-KEM-768 (suite `0x01`/`0x02`). The DB is not
+/// re-encrypted: the DEK is unchanged, only its wrapping is. The KEK keeps
+/// its version semantics (bound, or bound to the current rollback counter).
+///
+/// Skipped while a rekey is staged (`.pending`): recovery owns the KEK
+/// then, and the next open re-wraps whichever KEK it promoted. The new KEK
+/// is checked to open to the same DEK before it replaces the live one,
+/// which it does atomically, so a crash leaves either the old or the new
+/// KEK — both open the DB.
+fn rewrap_kek_to_mlkem1024(
+    paths: &AtRestPaths,
+    key: &AtRestKey,
+    binding: &[u8],
+    counter: Option<&dyn rollback::RollbackCounter>,
+    dek: &[u8; DEK_LEN],
+) -> Result<(), GroupError> {
+    if !key.is_mlkem1024() || kek_pending_path(&paths.kek).exists() {
+        return Ok(());
+    }
+    let live = fs::read(&paths.kek)
+        .map_err(|e| GroupError::Storage(format!("read KEK {:?}: {e}", paths.kek)))?;
+    if live.len() < KEK_HEADER_LEN || live[9] == KEK_SUITE_MLKEM1024_AES256 {
+        return Ok(());
+    }
+    let cval = counter.map(|c| c.current()).transpose()?;
+    let new = key.seal_dek(dek, binding, cval)?;
+    let check = key.decapsulate_dek(&new, binding, cval)?;
+    if check.as_ref() != dek {
+        return Err(GroupError::Backend("at-rest re-wrap: KEK check failed".into()));
+    }
+    write_atomic_secret(&paths.kek, &new)
+}
+
 /// Path of the staging KEK written during a rekey (`<kek>.pending`).
 fn kek_pending_path(kek: &Path) -> PathBuf {
     let mut s = kek.as_os_str().to_owned();
@@ -815,7 +1007,7 @@ pub(crate) fn rotate_dek_with(
         ));
     }
 
-    let at_rest_key = AtRestKey::load_encrypted(&paths.key, passphrase.as_str())?;
+    let at_rest_key = load_key_upgrading(&paths.key, passphrase.as_str())?;
 
     // Recover the current DEK, finishing any prior interrupted rekey first
     // so we start from a consistent DB/KEK pair.
@@ -966,6 +1158,14 @@ fn at_rest_suite() -> Result<HybridCipherSuiteProvider<HybridSuite>, GroupError>
              is OpenSSL configured with X25519 + SHA-512 + AES-256-GCM?"
                 .into(),
         )
+    })
+}
+
+/// The ML-KEM-1024 at-rest HPKE suite: X25519 + ML-KEM-1024, HKDF-SHA512,
+/// AES-256-GCM (KEK suite byte [`KEK_SUITE_MLKEM1024_AES256`]).
+fn at_rest_suite_1024() -> Result<HybridCipherSuiteProvider<HybridSuite>, GroupError> {
+    build_at_rest_suite_1024().ok_or_else(|| {
+        GroupError::Backend("at-rest ML-KEM-1024 suite (0xF104) construction failed".into())
     })
 }
 
@@ -1144,7 +1344,7 @@ mod tests {
         // A v0x01 KEK written before per-DB binding existed (HPKE info =
         // bare HPKE_INFO) must keep opening regardless of the binding
         // passed in, so existing on-disk DBs are not orphaned.
-        let key = AtRestKey::generate().expect("generate");
+        let key = AtRestKey::generate_v1().expect("generate");
         let mut dek = Zeroizing::new([0u8; DEK_LEN]);
         OsRng.fill_bytes(dek.as_mut_slice());
         // Hand-build a legacy KEK: version 0x01 (unbound info), suite 0x01
@@ -1168,12 +1368,188 @@ mod tests {
 
     #[test]
     fn new_kek_uses_aes256_suite_byte() {
-        // A freshly encapsulated KEK must advertise the AES-256 suite
-        // (0x02) and the bound version (0x02).
+        // A freshly encapsulated KEK advertises the bound version (0x02) and
+        // the ML-KEM-1024 / AES-256 suite (0x03); a not-yet-upgraded v1 key
+        // still seals the X-Wing / AES-256 suite (0x02).
         let key = AtRestKey::generate().expect("generate");
         let (kek, _dek) = key.encapsulate_dek(TEST_BINDING, None).expect("encap");
         assert_eq!(kek[8], KEK_VERSION_BOUND, "version byte");
-        assert_eq!(kek[9], KEK_SUITE_XWING_AES256, "suite byte");
+        assert_eq!(kek[9], KEK_SUITE_MLKEM1024_AES256, "suite byte");
+        let v1 = AtRestKey::generate_v1().expect("v1");
+        let (kek, _dek) = v1.encapsulate_dek(TEST_BINDING, None).expect("encap v1");
+        assert_eq!(kek[9], KEK_SUITE_XWING_AES256);
+    }
+
+    /// Phase 3b: an upgraded key seals under ML-KEM-1024 and still opens
+    /// every KEK its ML-KEM-768 pair sealed; the envelope round-trips with
+    /// and without the kept pair; each suite refuses a key that lacks the
+    /// pair it needs.
+    #[test]
+    fn upgraded_key_opens_old_and_new_keks() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("at-rest.key");
+        let v1 = AtRestKey::generate_v1().unwrap();
+        let (old_kek, old_dek) = v1.encapsulate_dek(TEST_BINDING, None).unwrap();
+        v1.save_encrypted(&path, TEST_PASS).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[8], ATREST_VERSION_V1);
+
+        let v1 = AtRestKey::load_encrypted(&path, TEST_PASS).unwrap();
+        assert!(!v1.is_mlkem1024());
+        // A v1 key cannot open an ML-KEM-1024 KEK.
+        let fresh = AtRestKey::generate().unwrap();
+        let (k1024, _) = fresh.encapsulate_dek(TEST_BINDING, None).unwrap();
+        let err = v1.decapsulate_dek(&k1024, TEST_BINDING, None).unwrap_err().to_string();
+        assert!(err.contains("ML-KEM-1024"), "{err}");
+        // ... and a fresh v2 key (no kept pair) cannot open an ML-KEM-768 KEK.
+        let err = fresh.decapsulate_dek(&old_kek, TEST_BINDING, None).unwrap_err().to_string();
+        assert!(err.contains("ML-KEM-768"), "{err}");
+
+        let up = v1.upgraded().unwrap();
+        assert!(up.is_mlkem1024());
+        up.save_encrypted(&path, TEST_PASS).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes[8], ATREST_VERSION_V2);
+        assert_eq!(
+            bytes.len(),
+            ATREST_HEADER_LEN
+                + HYBRID1024_SK_LEN + HYBRID1024_PK_LEN + HYBRID_SK_LEN + HYBRID_PK_LEN
+                + ATREST_TAG_LEN
+        );
+
+        let up = AtRestKey::load_encrypted(&path, TEST_PASS).unwrap();
+        assert_eq!(
+            up.decapsulate_dek(&old_kek, TEST_BINDING, None).unwrap().as_ref(),
+            old_dek.as_ref()
+        );
+        let new_kek = up.seal_dek(&old_dek, TEST_BINDING, None).unwrap();
+        assert_eq!(new_kek[9], KEK_SUITE_MLKEM1024_AES256);
+        assert_eq!(
+            up.decapsulate_dek(&new_kek, TEST_BINDING, None).unwrap().as_ref(),
+            old_dek.as_ref()
+        );
+        // Upgrading twice changes nothing.
+        let again = up.upgraded().unwrap();
+        assert!(again.legacy.is_some());
+
+        // A v2 key without a kept pair round-trips too.
+        fresh.save_encrypted(&path, TEST_PASS).unwrap();
+        let back = AtRestKey::load_encrypted(&path, TEST_PASS).unwrap();
+        assert!(back.is_mlkem1024() && back.legacy.is_none());
+        // A v1 header over a v2 payload is refused, not misparsed. (The
+        // header is AAD, so flipping it fails the tag first.)
+        let mut bad = fs::read(&path).unwrap();
+        bad[8] = ATREST_VERSION_V1;
+        fs::write(&path, &bad).unwrap();
+        assert!(AtRestKey::load_encrypted(&path, TEST_PASS).is_err());
+    }
+
+    /// Write a pre-Phase-3b at-rest triple: a v1 key and a KEK sealed under
+    /// its ML-KEM-768 pair (`suite`, optionally under a rollback counter),
+    /// with the DB created under that DEK.
+    fn seed_v1_triple(paths: &AtRestPaths, pass: &str, counter: Option<u64>) -> [u8; DEK_LEN] {
+        let key = AtRestKey::generate_v1().unwrap();
+        key.save_encrypted(&paths.key, pass).unwrap();
+        let (kek, dek) = key.encapsulate_dek(&db_binding(&paths.db), counter).unwrap();
+        assert_eq!(kek[9], KEK_SUITE_XWING_AES256);
+        write_atomic_secret(&paths.kek, &kek).unwrap();
+        drop(GroupStorage::open_at_with_raw_key(&paths.db, &dek).unwrap());
+        *dek
+    }
+
+    /// Opening a pre-Phase-3b DB upgrades the key file and re-wraps the KEK
+    /// under ML-KEM-1024 without re-encrypting the DB (same DEK). Another DB
+    /// sharing the key file, still on its ML-KEM-768 KEK, keeps opening and
+    /// is re-wrapped in turn.
+    #[test]
+    fn opening_a_v1_triple_migrates_key_and_kek_in_place() {
+        let dir = tempdir().unwrap();
+        let pass = Zeroizing::new(TEST_PASS.to_string());
+        let a = AtRestPaths::from_db_path(dir.path().join("groups.db"));
+        let b = AtRestPaths::from_db_path(dir.path().join("other.db"));
+        let dek_a = seed_v1_triple(&a, &pass, None);
+        // DB `b` shares a's key file (the default layout): seal its KEK under
+        // the same v1 key.
+        let key = AtRestKey::load_encrypted(&a.key, &pass).unwrap();
+        let (kek_b, dek_b) = key.encapsulate_dek(&db_binding(&b.db), None).unwrap();
+        write_atomic_secret(&b.kek, &kek_b).unwrap();
+        drop(GroupStorage::open_at_with_raw_key(&b.db, &dek_b).unwrap());
+
+        let got = resolve_dek(&a, &pass).unwrap();
+        assert_eq!(got.as_ref(), &dek_a, "the DEK is unchanged");
+        assert_eq!(fs::read(&a.key).unwrap()[8], ATREST_VERSION_V2);
+        let kek = fs::read(&a.kek).unwrap();
+        assert_eq!((kek[8], kek[9]), (KEK_VERSION_BOUND, KEK_SUITE_MLKEM1024_AES256));
+        assert!(dek_opens_db(&a.db, &got));
+        // `b` has not been opened yet: still an ML-KEM-768 KEK.
+        assert_eq!(fs::read(&b.kek).unwrap()[9], KEK_SUITE_XWING_AES256);
+
+        // Reopening `a` is a no-op; `b` opens through the kept pair and is
+        // re-wrapped.
+        assert_eq!(resolve_dek(&a, &pass).unwrap().as_ref(), &dek_a);
+        assert_eq!(fs::read(&a.kek).unwrap(), kek);
+        assert_eq!(resolve_dek(&b, &pass).unwrap().as_ref(), dek_b.as_ref());
+        assert_eq!(fs::read(&b.kek).unwrap()[9], KEK_SUITE_MLKEM1024_AES256);
+        drop(open_at_rest_storage(&b, &pass).expect("b opens"));
+        drop(open_at_rest_storage(&a, &pass).expect("a opens"));
+    }
+
+    /// Under an active rollback counter the re-wrapped KEK stays bound to
+    /// the current counter, so rollback detection keeps working after the
+    /// migration.
+    #[test]
+    fn migration_keeps_the_rollback_counter_binding() {
+        use crate::group::rollback::RollbackCounter as _;
+        let dir = tempdir().unwrap();
+        let pass = Zeroizing::new(TEST_PASS.to_string());
+        let paths = AtRestPaths::from_db_path(dir.path().join("groups.db"));
+        let counter = crate::group::rollback::MemoryCounter::new(5);
+        let dek = seed_v1_triple(&paths, &pass, Some(5));
+        let old_kek = fs::read(&paths.kek).unwrap();
+
+        let got = resolve_dek_with(&paths, &pass, Some(&counter)).unwrap();
+        assert_eq!(got.as_ref(), &dek);
+        let kek = fs::read(&paths.kek).unwrap();
+        assert_eq!((kek[8], kek[9]), (KEK_VERSION_COUNTER_BOUND, KEK_SUITE_MLKEM1024_AES256));
+
+        // A rekey after the migration advances the counter; restoring the
+        // pre-migration KEK is then a rollback.
+        rotate_dek_with(&paths, &pass, Some(&counter)).unwrap();
+        assert_eq!(counter.current().unwrap(), 6);
+        write_atomic_secret(&paths.kek, &old_kek).unwrap();
+        assert!(resolve_dek_with(&paths, &pass, Some(&counter)).is_err());
+    }
+
+    /// No re-wrap while a rekey is staged: recovery owns the KEK then.
+    #[test]
+    fn no_rewrap_while_a_rekey_is_pending() {
+        let dir = tempdir().unwrap();
+        let pass = Zeroizing::new(TEST_PASS.to_string());
+        let paths = AtRestPaths::from_db_path(dir.path().join("groups.db"));
+        let dek = seed_v1_triple(&paths, &pass, None);
+        // A stale pending (the DB is still on the live DEK).
+        let key = AtRestKey::load_encrypted(&paths.key, &pass).unwrap();
+        let (pending, _) = key.encapsulate_dek(&db_binding(&paths.db), None).unwrap();
+        write_atomic_secret(&kek_pending_path(&paths.kek), &pending).unwrap();
+
+        // This open discards the stale pending, so it is gone before the
+        // re-wrap check: the KEK is re-wrapped in the same open.
+        assert_eq!(resolve_dek(&paths, &pass).unwrap().as_ref(), &dek);
+        assert!(!kek_pending_path(&paths.kek).exists());
+        assert_eq!(fs::read(&paths.kek).unwrap()[9], KEK_SUITE_MLKEM1024_AES256);
+
+        // With a pending present at the time of the check, the live KEK is
+        // left alone.
+        let key = AtRestKey::load_encrypted(&paths.key, &pass).unwrap();
+        let live_v1 = {
+            // Put a 768-sealed live KEK back via the kept pair.
+            let (s, p) = key.mlkem768_pair().unwrap();
+            let k = AtRestKey { sk: s.clone(), pk: p.clone(), is_1024: false, legacy: None };
+            k.seal_dek(&dek, &db_binding(&paths.db), None).unwrap()
+        };
+        write_atomic_secret(&paths.kek, &live_v1).unwrap();
+        write_atomic_secret(&kek_pending_path(&paths.kek), &live_v1).unwrap();
+        rewrap_kek_to_mlkem1024(&paths, &key, &db_binding(&paths.db), None, &dek).unwrap();
+        assert_eq!(fs::read(&paths.kek).unwrap()[9], KEK_SUITE_XWING_AES256);
     }
 
     #[test]
@@ -1182,7 +1558,7 @@ mod tests {
         // upgrade are version 0x02 (bound) + suite 0x01 (AES-128). They
         // must keep opening under the legacy suite with the matching
         // binding.
-        let key = AtRestKey::generate().expect("generate");
+        let key = AtRestKey::generate_v1().expect("generate");
         let mut dek = Zeroizing::new([0u8; DEK_LEN]);
         OsRng.fill_bytes(dek.as_mut_slice());
         let suite = at_rest_suite_legacy().expect("legacy suite");
@@ -1209,7 +1585,7 @@ mod tests {
         // distinct from AES-128 (the explicit SHA-512 KDF + AES-256 AEAD
         // really take effect, not a silent 128-bit downgrade): a KEK
         // sealed AES-256 must not open under the legacy AES-128 suite.
-        let key = AtRestKey::generate().expect("gen");
+        let key = AtRestKey::generate_v1().expect("gen");
         let (kek, dek) = key.encapsulate_dek(TEST_BINDING, None).expect("encap");
         assert_eq!(kek[9], KEK_SUITE_XWING_AES256);
 

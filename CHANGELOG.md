@@ -18,6 +18,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **保存場所の at-rest 鍵を ML-KEM-1024 にした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 3b）。
+  MLS・受信箱サーバ・prekey の DB の鍵（DEK）を、X25519 + ML-KEM-1024（HKDF-SHA512 / AES-256-GCM）で包む。
+  既存の保存場所は **開いたときに自動で移る**: `at-rest.key` を v2 にし（旧い ML-KEM-768 の鍵も残す。鍵ファイルを共有する
+  他の DB の旧い `.kek` を開けるように）、その DB の `.kek` を同じ DEK のまま包み直す。DB 本体は再暗号化しない。
+  **移った後の `at-rest.key` は、これより前の nkct では読めない**ので、古いバイナリに戻す予定があれば先にバックアップを取る
+  （[移行ガイド §8.6](./docs/guides/PQ_MIGRATION_GUIDE.md)）。
 - **MLS グループチャットに suite `0xF103` を足し、新しい保存場所の既定にした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 3a）。
   X25519 + ML-KEM-1024、HKDF-SHA256 + AES-256-GCM、Ed25519 ‖ ML-DSA-87。保存場所は作ったときのスイートを記録し、
   それより前からある保存場所は `0xF101` のまま動く（MLS はグループのスイートを変えられないので、移るには新しい保存場所で
