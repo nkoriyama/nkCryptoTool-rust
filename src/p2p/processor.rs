@@ -151,8 +151,20 @@ const HANDSHAKE_CTX_IROH_V4: &[u8] = b"nkct-handshake-iroh-v2";
 const HANDSHAKE_KDF_INFO_V3: &str = "nk-auth-v3";
 const HANDSHAKE_KDF_INFO_V4: &str = "nk-auth-v4";
 
+/// Labels of the experimental v4+HQC handshake (`+hqc1` ALPNs). Distinct
+/// from plain v4, so a run with and one without HQC never accept each
+/// other's signatures or derive the same keys.
+const HANDSHAKE_CTX_IROH_V4_HQC: &[u8] = b"nkct-handshake-iroh-v2-hqc1";
+const HANDSHAKE_KDF_INFO_V4_HQC: &str = "nk-auth-v4-hqc1";
+
 fn handshake_ctx(config: &CryptoConfig) -> &'static [u8] {
-    if config.handshake_v4 { HANDSHAKE_CTX_IROH_V4 } else { HANDSHAKE_CTX_IROH }
+    if config.handshake_hqc {
+        HANDSHAKE_CTX_IROH_V4_HQC
+    } else if config.handshake_v4 {
+        HANDSHAKE_CTX_IROH_V4
+    } else {
+        HANDSHAKE_CTX_IROH
+    }
 }
 
 /// The ephemeral ECDH curve of the classical half and its SPKI DER length:
@@ -167,7 +179,64 @@ fn handshake_ecdh(config: &CryptoConfig) -> (&'static str, usize) {
 }
 
 fn handshake_kdf_info(config: &CryptoConfig) -> &'static str {
-    if config.handshake_v4 { HANDSHAKE_KDF_INFO_V4 } else { HANDSHAKE_KDF_INFO_V3 }
+    if config.handshake_hqc {
+        HANDSHAKE_KDF_INFO_V4_HQC
+    } else if config.handshake_v4 {
+        HANDSHAKE_KDF_INFO_V4
+    } else {
+        HANDSHAKE_KDF_INFO_V3
+    }
+}
+
+// Thin HQC wrappers for the experimental handshake. Without the feature
+// `handshake_hqc` is never set (no `+hqc1` ALPN is registered or offered),
+// so these are unreachable there; they error rather than panic.
+#[cfg(feature = "experimental-hqc")]
+mod hqc_kx {
+    use crate::error::Result;
+    use zeroize::Zeroizing;
+    pub const PK_LEN: usize = crate::hqc::PUBLIC_KEY_LEN;
+    pub const CT_LEN: usize = crate::hqc::CIPHERTEXT_LEN;
+    pub fn keygen() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+        crate::hqc::keygen()
+    }
+    pub fn encap(pk: &[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+        crate::hqc::encapsulate(pk)
+    }
+    pub fn decap(sk: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        crate::hqc::decapsulate(sk, ct)
+    }
+}
+#[cfg(not(feature = "experimental-hqc"))]
+mod hqc_kx {
+    use crate::error::{CryptoError, Result};
+    use zeroize::Zeroizing;
+    pub const PK_LEN: usize = 0;
+    pub const CT_LEN: usize = 0;
+    fn off() -> CryptoError {
+        CryptoError::Parameter("HQC handshake needs the experimental-hqc feature".into())
+    }
+    pub fn keygen() -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+        Err(off())
+    }
+    pub fn encap(_pk: &[u8]) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+        Err(off())
+    }
+    pub fn decap(_sk: &[u8], _ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        Err(off())
+    }
+}
+
+/// `ss_ecdh ‖ ss_mlkem [‖ ss_hqc]`, the KDF input (design memo §3.1).
+fn combine_secrets(parts: &[&[u8]]) -> Result<crate::utils::SecureBuffer> {
+    let total = parts.iter().map(|p| p.len()).sum();
+    let mut buf = crate::utils::SecureBuffer::new(total)?;
+    let mut off = 0;
+    for p in parts {
+        buf[off..off + p.len()].copy_from_slice(p);
+        off += p.len();
+    }
+    Ok(buf)
 }
 
 /// The ML-KEM parameter set of a decrypted PKCS#8 private key, from its OID.
@@ -849,6 +918,7 @@ impl NetworkProcessor {
                     return;
                 }
                 config.handshake_v4 = v4;
+                config.handshake_hqc = crate::network::is_hqc_alpn(incoming.protocol.0);
                 if v4 {
                     config.pqc_kem_algo = crate::network::HANDSHAKE_V4_KEM.to_string();
                 }
@@ -1054,6 +1124,7 @@ impl NetworkProcessor {
             )));
         }
         config.handshake_v4 = v4;
+        config.handshake_hqc = crate::network::is_hqc_alpn(incoming.protocol.0);
         if v4 {
             config.pqc_kem_algo = crate::network::HANDSHAKE_V4_KEM.to_string();
         }
@@ -1182,6 +1253,15 @@ impl NetworkProcessor {
 
             tb.append_lp(&client_ecc_pub); // #3
             tb.append_lp(&client_kem_pub); // #4
+            // #4b (v4+HQC): the initiator's ephemeral HQC-192 public key.
+            let client_hqc_pub = if config.handshake_hqc {
+                let pk = CommonProcessor::read_vec(&mut reader).await?;
+                ensure_field_len("#4b initiator HQC ek", pk.len(), Some(hqc_kx::PK_LEN))?;
+                tb.append_lp(&pk); // #4b
+                Some(pk)
+            } else {
+                None
+            };
 
             let mut client_auth_flag = [0u8; 1];
             reader.read_exact(&mut client_auth_flag).await.map_err(|e| CryptoError::FileRead(e.to_string()))?;
@@ -1356,21 +1436,29 @@ impl NetworkProcessor {
             let (ecdh_curve, _) = handshake_ecdh(config);
             let client_ecc_pub_clone = client_ecc_pub.clone();
             let client_kem_pub_clone = client_kem_pub.clone();
-            let (server_ecc_pub, ss_ecc, kem_ss, kem_ct) = tokio::task::spawn_blocking(move || {
+            let client_hqc_pub_clone = client_hqc_pub.clone();
+            let (server_ecc_pub, ss_ecc, kem_ss, kem_ct, hqc) = tokio::task::spawn_blocking(move || {
                 let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair(ecdh_curve)?;
                 let ss_ecc = backend::ecc_dh(&ecc_priv, &client_ecc_pub_clone, None)?;
                 let (k_ss, k_ct) = backend::pqc_encap(&kem_algo, &client_kem_pub_clone)?;
-                Ok::<(Vec<u8>, Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, Vec<u8>), CryptoError>((
-                    ecc_pub, ss_ecc, k_ss, k_ct,
-                ))
+                let hqc = client_hqc_pub_clone.as_deref().map(hqc_kx::encap).transpose()?;
+                Ok::<_, CryptoError>((ecc_pub, ss_ecc, k_ss, k_ct, hqc))
             }).await.map_err(|e| CryptoError::Parameter(e.to_string()))??;
+            let (hqc_ct, hqc_ss) = match hqc {
+                Some((ct, ss)) => (Some(ct), Some(ss)),
+                None => (None, None),
+            };
 
-            let mut combined_ss = crate::utils::SecureBuffer::new(ss_ecc.len() + kem_ss.len())?;
-            combined_ss[..ss_ecc.len()].copy_from_slice(&ss_ecc);
-            combined_ss[ss_ecc.len()..].copy_from_slice(&kem_ss);
+            let combined_ss = match &hqc_ss {
+                Some(h) => combine_secrets(&[&ss_ecc, &kem_ss, h])?,
+                None => combine_secrets(&[&ss_ecc, &kem_ss])?,
+            };
 
             tb.append_lp(&server_ecc_pub); // #8
             tb.append_lp(&kem_ct); // #9
+            if let Some(ct) = &hqc_ct {
+                tb.append_lp(ct); // #9b (v4+HQC)
+            }
 
             // Which identity to present. Under v4 a node may hold both its
             // composite and its ML-DSA identity; the initiator's #7 says which
@@ -1500,6 +1588,9 @@ impl NetworkProcessor {
 
             CommonProcessor::write_vec(&mut writer, &server_ecc_pub).await?;
             CommonProcessor::write_vec(&mut writer, &kem_ct).await?;
+            if let Some(ct) = &hqc_ct {
+                CommonProcessor::write_vec(&mut writer, ct).await?;
+            }
             writer.write_all(&server_auth_flag).await.map_err(|e| CryptoError::FileRead(e.to_string()))?;
             if server_auth_flag[0] & hs_flags::RESPONDER_SELF_AUTH != 0 {
                 CommonProcessor::write_vec(&mut writer, &server_dsa_pub).await?;
@@ -1732,11 +1823,17 @@ impl NetworkProcessor {
         // servers; the server picks. `--no-legacy-handshake` offers only v4.
         let alpn_v4 = crate::network::handshake_alpn_v4(alpn)
             .ok_or_else(|| CryptoError::Parameter("no v4 ALPN for this protocol".to_string()))?;
-        let offers: Vec<P2pProtocol> = if config.no_legacy_handshake {
+        #[allow(unused_mut)]
+        let mut offers: Vec<P2pProtocol> = if config.no_legacy_handshake {
             vec![P2pProtocol(alpn_v4)]
         } else {
             vec![P2pProtocol(alpn_v4), P2pProtocol(alpn)]
         };
+        // Experimental builds also offer v4+HQC, first.
+        #[cfg(feature = "experimental-hqc")]
+        if let Some(h) = crate::network::handshake_alpn_hqc(alpn) {
+            offers.insert(0, P2pProtocol(h));
+        }
 
         let res = tokio::select! {
             r = async {
@@ -1829,7 +1926,8 @@ impl NetworkProcessor {
                 // The server's choice decides the handshake version (and with
                 // it the ephemeral KEM, signature context and KDF label).
                 let mut config = config.clone();
-                config.handshake_v4 = selected.0 == alpn_v4;
+                config.handshake_hqc = crate::network::is_hqc_alpn(selected.0);
+                config.handshake_v4 = selected.0 == alpn_v4 || config.handshake_hqc;
                 if config.handshake_v4 {
                     config.pqc_kem_algo = crate::network::HANDSHAKE_V4_KEM.to_string();
                 }
@@ -1853,7 +1951,13 @@ impl NetworkProcessor {
                 }
                 eprintln!(
                     "[nkct] handshake {} ({})",
-                    if config.handshake_v4 { "v4" } else { "v3 (legacy peer)" },
+                    if config.handshake_hqc {
+                        "v4+HQC (experimental)"
+                    } else if config.handshake_v4 {
+                        "v4"
+                    } else {
+                        "v3 (legacy peer)"
+                    },
                     String::from_utf8_lossy(selected.0)
                 );
 
@@ -1881,6 +1985,17 @@ impl NetworkProcessor {
 
                     tb.append_lp(&client_ecc_pub); // #3
                     tb.append_lp(&client_kem_pub); // #4
+                    // #4b (v4+HQC): an ephemeral HQC-192 key pair for this connection.
+                    let client_hqc = if config.handshake_hqc {
+                        let (pk, sk) = tokio::task::spawn_blocking(hqc_kx::keygen)
+                            .await
+                            .map_err(|e| CryptoError::Parameter(e.to_string()))??;
+                        CommonProcessor::write_vec(&mut writer, &pk).await?;
+                        tb.append_lp(&pk); // #4b
+                        Some(sk)
+                    } else {
+                        None
+                    };
 
                     // #5 initiator flags: bit0 = self-auth (we hold a signing key);
                     // bit1 = expects_responder_auth (we hold a responder pin and WILL
@@ -1979,11 +2094,21 @@ impl NetworkProcessor {
                     ensure_field_len("#8 responder ECDH", server_ecc_pub.len(), Some(handshake_ecdh(&config).1))?;
                     let kem_ct = CommonProcessor::read_vec(&mut reader).await?;
                     ensure_field_len("#9 ML-KEM ct", kem_ct.len(), backend::mlkem_ct_len(&config.pqc_kem_algo))?;
+                    let hqc_ct = if config.handshake_hqc {
+                        let ct = CommonProcessor::read_vec_max(&mut reader, hqc_kx::CT_LEN).await?;
+                        ensure_field_len("#9b HQC ct", ct.len(), Some(hqc_kx::CT_LEN))?;
+                        Some(ct)
+                    } else {
+                        None
+                    };
                     let mut server_auth_flag = [0u8; 1];
                     reader.read_exact(&mut server_auth_flag).await.map_err(|e| CryptoError::FileRead(e.to_string()))?;
 
                     tb.append_lp(&server_ecc_pub); // #8
                     tb.append_lp(&kem_ct); // #9
+                    if let Some(ct) = &hqc_ct {
+                        tb.append_lp(ct); // #9b
+                    }
                     tb.append_raw(&server_auth_flag); // #10 responder flags
                     if server_auth_flag[0] & !responder_flags_allowed(&config) != 0 {
                         return Err(CryptoError::Parameter(
@@ -2101,16 +2226,19 @@ impl NetworkProcessor {
                     let passphrase = config.passphrase.clone();
                     let kem_algo_clone = kem_algo.clone();
 
-                    let (ss_ecc, kem_ss) = tokio::task::spawn_blocking(move || {
+                    let hqc_parts = client_hqc.clone().zip(hqc_ct.clone());
+                    let (ss_ecc, kem_ss, hqc_ss) = tokio::task::spawn_blocking(move || {
                         let ss_ecc = backend::ecc_dh(&client_ecc_priv_clone, &server_ecc_pub_clone, None)?;
                         let p_str = passphrase.as_deref().map(|s| s.as_str());
                         let kem_ss = backend::pqc_decap(&kem_algo_clone, &client_kem_priv_clone, &kem_ct_clone, p_str)?;
-                        Ok::<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>), CryptoError>((ss_ecc, kem_ss))
+                        let hqc_ss = hqc_parts.map(|(sk, ct)| hqc_kx::decap(&sk, &ct)).transpose()?;
+                        Ok::<_, CryptoError>((ss_ecc, kem_ss, hqc_ss))
                     }).await.map_err(|e| CryptoError::Parameter(e.to_string()))??;
 
-                    let mut combined_ss = crate::utils::SecureBuffer::new(ss_ecc.len() + kem_ss.len())?;
-                    combined_ss[..ss_ecc.len()].copy_from_slice(&ss_ecc);
-                    combined_ss[ss_ecc.len()..].copy_from_slice(&kem_ss);
+                    let combined_ss = match &hqc_ss {
+                        Some(h) => combine_secrets(&[&ss_ecc, &kem_ss, h])?,
+                        None => combine_secrets(&[&ss_ecc, &kem_ss])?,
+                    };
 
                     // Salt = SHA3-256(full transcript) via the SAME builder — no
                     // separate digest path that could drift from the bound bytes.
@@ -2910,6 +3038,52 @@ mod tests {
         }
         // And a pin of the wrong kind for the right key bytes does not pass.
         assert!(!mock_auth_handshake(server(), CryptoConfig::default(), true, Some((tri_fp, false))).await.0);
+    }
+
+    /// v4+HQC end to end (feature `experimental-hqc`): the client offers
+    /// only the `+hqc1` ALPN, so success means both sides ran the HQC
+    /// exchange (#4b / #9b, the HQC labels) and derived the same keys.
+    #[cfg(feature = "experimental-hqc")]
+    #[tokio::test]
+    async fn experimental_hqc_handshake_roundtrip() {
+        let net = MockNetwork::new();
+        let server_id = P2pPeerId::new([1; 32]);
+        let client_id = P2pPeerId::new([2; 32]);
+        let hqc = P2pProtocol(crate::network::handshake_alpn_hqc(ALPN_FILE).unwrap());
+        let server_ep = Arc::new(net.register(
+            server_id,
+            vec![hqc, P2pProtocol(crate::network::ALPN_FILE_V4), P2pProtocol(ALPN_FILE)],
+        ));
+        let client_ep = Arc::new(net.register(client_id, vec![hqc]));
+        let mut server = CryptoConfig::default();
+        server.serve_chat = true;
+        server.allow_unauth = true;
+        server.handshake_timeout = 10;
+        server.no_legacy_handshake = true;
+        let mut client = CryptoConfig::default();
+        client.allow_unauth = true;
+        client.handshake_timeout = 10;
+        let addr = server_ep.local_addr().await.unwrap();
+        client.connect_addr = Some(Ticket::new(addr, None, None).to_string());
+        let server_proc = NetworkProcessor::new(server, server_ep, Arc::new(TestIOProvider));
+        let client_proc = NetworkProcessor::new(client, client_ep, Arc::new(TestIOProvider));
+        let task = tokio::spawn(async move {
+            server_proc.run_listen_once_with_progress(|_| {}, |_| {}, None).await
+        });
+        let c = client_proc.run_connect().await;
+        assert!(c.is_ok(), "client: {:?}", c.err());
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(20), task).await, Ok(Ok(Ok(())))));
+    }
+
+    #[test]
+    fn hqc_handshake_labels_differ_from_v4() {
+        let mut c = CryptoConfig::default();
+        c.handshake_v4 = true;
+        let (v4_ctx, v4_info) = (handshake_ctx(&c), handshake_kdf_info(&c));
+        c.handshake_hqc = true;
+        assert_ne!(handshake_ctx(&c), v4_ctx);
+        assert_ne!(handshake_kdf_info(&c), v4_info);
+        assert_eq!(handshake_kdf_info(&c), "nk-auth-v4-hqc1");
     }
 
     #[test]

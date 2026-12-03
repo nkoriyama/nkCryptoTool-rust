@@ -642,7 +642,13 @@ impl IrohEndpoint {
         // v4 handshake ALPNs first: the accepting side picks the first of its
         // ALPNs that the client offered, so a new client (which offers v4 and
         // v3) gets v4 and an old one (v3 only) still gets v3.
-        let mut builder = preset_builder.alpns(vec![
+        #[allow(unused_mut)]
+        let mut alpns: Vec<Vec<u8>> = Vec::new();
+        // Experimental v4+HQC variants first, so two experimental builds pick
+        // them; everyone else never offers them and falls through to v4 / v3.
+        #[cfg(feature = "experimental-hqc")]
+        alpns.extend(crate::network::HANDSHAKE_ALPN_HQC.iter().map(|(_, h)| h.to_vec()));
+        alpns.extend([
             crate::network::ALPN_CHAT_V4.to_vec(),
             crate::network::ALPN_FILE_V4.to_vec(),
             crate::network::ALPN_SHELL_V4.to_vec(),
@@ -658,6 +664,7 @@ impl IrohEndpoint {
             crate::network::ALPN_SCP.to_vec(),
             crate::network::ALPN_PAIRING.to_vec(),
         ]);
+        let mut builder = preset_builder.alpns(alpns);
 
         // QUIC per-stream flow control. iroh's default stream receive window
         // (1.25 MB) is tuned for ~100 Mbit/s at 100 ms RTT; a higher-bandwidth or
@@ -729,7 +736,13 @@ impl IrohEndpoint {
             .await
             .map_err(|e| CryptoError::Parameter(e.to_string()))?;
 
-        let protocols = vec![
+        #[allow(unused_mut)]
+        let mut protocols: Vec<crate::p2p::P2pProtocol> = Vec::new();
+        #[cfg(feature = "experimental-hqc")]
+        protocols.extend(
+            crate::network::HANDSHAKE_ALPN_HQC.iter().map(|(_, h)| crate::p2p::P2pProtocol(h)),
+        );
+        protocols.extend([
             crate::p2p::P2pProtocol(crate::network::ALPN_CHAT_V4),
             crate::p2p::P2pProtocol(crate::network::ALPN_FILE_V4),
             crate::p2p::P2pProtocol(crate::network::ALPN_SHELL_V4),
@@ -744,7 +757,7 @@ impl IrohEndpoint {
             crate::p2p::P2pProtocol(crate::network::ALPN_FWD),
             crate::p2p::P2pProtocol(crate::network::ALPN_SCP),
             crate::p2p::P2pProtocol(crate::network::ALPN_PAIRING),
-        ];
+        ]);
         let mut ep = Self::from_endpoint(endpoint, protocols);
         // Relay is in use unless explicitly disabled (test mode or `--no-relay`).
         // A custom `--relay-url` and the n0 default both count as enabled.

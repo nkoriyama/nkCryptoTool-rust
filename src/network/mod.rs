@@ -81,13 +81,42 @@ pub const HANDSHAKE_ALPN_PAIRS: [(&[u8], &[u8]); 6] = [
     (ALPN_PAIRING, ALPN_PAIRING_V4),
 ];
 
+/// Experimental (feature `experimental-hqc`): the v4 handshake with HQC-192
+/// added to the key exchange (P-384 + ML-KEM-1024 + HQC-192;
+/// PQ_DIVERSITY_DESIGN §3.2). The `+hqc1` suffix versions the HQC encoding:
+/// when FIPS 207 is final the suffix moves, so builds with different HQC
+/// encodings never pick the same ALPN. Only registered and offered by builds
+/// with the feature; everyone else falls back to v4 / v3 automatically.
+pub const HANDSHAKE_ALPN_HQC: [(&[u8], &[u8]); 6] = [
+    (ALPN_CHAT, b"nkct/chat/3+hqc1"),
+    (ALPN_FILE, b"nkct/file/4+hqc1"),
+    (ALPN_SHELL, b"nkct/shell/3+hqc1"),
+    (ALPN_FWD, b"nkct/fwd/3+hqc1"),
+    (ALPN_SCP, b"nkct/scp/4+hqc1"),
+    (ALPN_PAIRING, b"nkct/pairing/2+hqc1"),
+];
+
 /// Map a negotiated ALPN to `(its v3 name, is_v4)`, so the dispatch keeps
-/// comparing against the v3 constants. Other ALPNs pass through as v3.
+/// comparing against the v3 constants. The HQC variants are v4 handshakes
+/// with an extra KEM, so they map as v4. Other ALPNs pass through as v3.
 pub fn handshake_alpn_base(alpn: &[u8]) -> (&[u8], bool) {
+    if let Some((v3, _)) = HANDSHAKE_ALPN_HQC.iter().find(|(_, h)| *h == alpn) {
+        return (v3, true);
+    }
     match HANDSHAKE_ALPN_PAIRS.iter().find(|(_, v4)| *v4 == alpn) {
         Some((v3, _)) => (v3, true),
         None => (alpn, false),
     }
+}
+
+/// Whether a negotiated ALPN is one of the experimental HQC variants.
+pub fn is_hqc_alpn(alpn: &[u8]) -> bool {
+    HANDSHAKE_ALPN_HQC.iter().any(|(_, h)| *h == alpn)
+}
+
+/// The experimental HQC variant of a v3 handshake ALPN.
+pub fn handshake_alpn_hqc(v3: &[u8]) -> Option<&'static [u8]> {
+    HANDSHAKE_ALPN_HQC.iter().find(|(a, _)| *a == v3).map(|(_, h)| *h)
 }
 
 /// The v4 twin of a v3 handshake ALPN.
@@ -778,13 +807,21 @@ impl NetworkProcessor {
     }
 
     pub async fn read_vec<R: AsyncReadExt + Unpin>(stream: &mut R) -> Result<Vec<u8>> {
+        Self::read_vec_max(stream, 8192).await
+    }
+
+    /// [`read_vec`](Self::read_vec) with a field-specific bound, for the
+    /// few fields that legitimately exceed 8 KiB (the HQC-192 ciphertext of
+    /// the experimental handshake is 8,978 B). The bound still applies
+    /// before any allocation.
+    pub async fn read_vec_max<R: AsyncReadExt + Unpin>(stream: &mut R, max: usize) -> Result<Vec<u8>> {
         let mut len_bytes = [0u8; 4];
         stream
             .read_exact(&mut len_bytes)
             .await
             .map_err(|e| CryptoError::FileRead(e.to_string()))?;
         let len = u32::from_le_bytes(len_bytes) as usize;
-        if len > 8192 {
+        if len > max {
             return Err(CryptoError::Parameter("Vector too large".to_string()));
         }
         let mut v = vec![0u8; len];
@@ -1557,6 +1594,12 @@ mod tests {
             assert_eq!(handshake_alpn_base(v4), (v3, true));
             assert_eq!(handshake_alpn_base(v3), (v3, false));
             assert_eq!(handshake_alpn_v4(v3), Some(v4));
+        }
+        for (v3, h) in HANDSHAKE_ALPN_HQC {
+            assert!(h.ends_with(b"+hqc1"));
+            assert_eq!(handshake_alpn_base(h), (v3, true), "HQC variants are v4 handshakes");
+            assert!(is_hqc_alpn(h) && !is_hqc_alpn(v3));
+            assert_eq!(handshake_alpn_hqc(v3), Some(h));
         }
         assert_eq!(handshake_alpn_base(ALPN_MLS), (ALPN_MLS, false));
         assert_eq!(handshake_alpn_v4(ALPN_MLS), None);

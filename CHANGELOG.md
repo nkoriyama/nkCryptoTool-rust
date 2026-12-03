@@ -18,6 +18,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **実験: P2P の鍵交換にも HQC-192 を加えた（v4+HQC）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 2 の P2P 部分）。
+  feature `experimental-hqc` のビルド同士は、P-384 + ML-KEM-1024 + HQC-192 で鍵を共有する（ALPN `nkct/shell/3+hqc1` など。
+  どれか 1 つが破られずに残れば、記録された通信は読めない）。機能なしのビルドとは自動で v4 に戻る。
+  HQC の暗号文（8,978 B）を受け取るため、フィールドごとに上限を決められる読み取り（`read_vec_max`）を足した。
+  FIPS 207 は未確定なので、ワイヤ形式の互換は約束しない（形式が変わったら ALPN の `+hqc1` を上げる）。
 - **[耐量子の多様化への移行ガイド](./docs/guides/PQ_MIGRATION_GUIDE.md)**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 7 段目）。
   旧来の ML-DSA-65 の ID と ML-KEM-768 の鍵から、3 鍵の複合 ID と ML-KEM-1024 へ移る手順を、推奨の順序と機能ごと
   （KeyBundle と移行声明、ファイル署名、P2P、ペアリング、PQFS、`--mode ecc`、HQC）にまとめた。
