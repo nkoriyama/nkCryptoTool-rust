@@ -58,7 +58,32 @@ pub struct Ticket {
     pub pqc_enc_fp: [u8; 32],
 }
 
+/// `pqc_fp_algo` bit: `pqc_sign_fp` is present.
+pub const FP_SIGN: u8 = 0x01;
+/// `pqc_fp_algo` bit: `pqc_enc_fp` is present.
+pub const FP_ENC: u8 = 0x02;
+/// `pqc_fp_algo` bit (ticket version 2 only): `pqc_sign_fp` is the
+/// fingerprint of a composite identity (Ed25519 + ML-DSA-87 + SLH-DSA),
+/// which only the v4 handshake can authenticate. It needs a new ticket
+/// version: a v1 parser ignores unknown bits, so an old client handed this
+/// pin would have dialled without one instead of failing.
+pub const FP_SIGN_COMPOSITE: u8 = 0x04;
+
 impl Ticket {
+    /// A version-2 ticket pinning the composite identity `tri_fp`.
+    pub fn new_composite(addr: PeerAddr, tri_fp: [u8; 32], pqc_enc_fp: Option<[u8; 32]>) -> Self {
+        let mut t = Self::new(addr, Some(tri_fp), pqc_enc_fp);
+        t.version = 2;
+        t.pqc_fp_algo |= FP_SIGN_COMPOSITE;
+        t
+    }
+
+    /// The signing pin: `(fingerprint, is_composite)`.
+    pub fn sign_pin(&self) -> Option<([u8; 32], bool)> {
+        (self.pqc_fp_algo & FP_SIGN != 0)
+            .then_some((self.pqc_sign_fp, self.pqc_fp_algo & FP_SIGN_COMPOSITE != 0))
+    }
+
     /// Build a ticket from a transport-agnostic [`PeerAddr`]. Backends
     /// (currently iroh) are responsible for converting their native
     /// address type to [`PeerAddr`] before calling this.
@@ -143,7 +168,7 @@ impl FromStr for Ticket {
         };
 
         let version = take(&mut offset, 1)?[0];
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(CryptoError::Parameter(format!("Unsupported ticket version: {}", version)));
         }
 
@@ -197,6 +222,26 @@ impl FromStr for Ticket {
         let pqc_fp_algo = take(&mut offset, 1)?[0];
         let pqc_sign_fp: [u8; 32] = take(&mut offset, 32)?.try_into().unwrap();
         let pqc_enc_fp: [u8; 32] = take(&mut offset, 32)?.try_into().unwrap();
+        // v1 keeps its historical leniency about other bits, except the
+        // composite bit, which a v1 ticket must not carry (an old producer
+        // never set it; a new one bumps the version). v2 is strict.
+        if version == 1 && pqc_fp_algo & FP_SIGN_COMPOSITE != 0 {
+            return Err(CryptoError::Parameter(
+                "ticket v1 cannot carry a composite-identity pin".to_string(),
+            ));
+        }
+        if version == 2 {
+            if pqc_fp_algo & !(FP_SIGN | FP_ENC | FP_SIGN_COMPOSITE) != 0 {
+                return Err(CryptoError::Parameter(format!(
+                    "ticket v2: unknown fingerprint bits {pqc_fp_algo:#04x}"
+                )));
+            }
+            if pqc_fp_algo & FP_SIGN_COMPOSITE != 0 && pqc_fp_algo & FP_SIGN == 0 {
+                return Err(CryptoError::Parameter(
+                    "ticket v2: composite bit without a signing fingerprint".to_string(),
+                ));
+            }
+        }
 
         Ok(Self {
             version,
@@ -255,6 +300,45 @@ mod tests {
     // Wrap an arbitrary ticket body in a valid CRC + base32 envelope, exactly
     // as a (possibly malicious) producer would. The CRC is computed over the
     // attacker-chosen body, so it is never a barrier to a crafted ticket.
+    fn addr() -> PeerAddr {
+        PeerAddr {
+            peer_id: PeerId::new([9; 32]),
+            relay_url: None,
+            direct_addrs: vec!["127.0.0.1:4433".parse().unwrap()],
+        }
+    }
+
+    #[test]
+    fn composite_ticket_is_v2_and_roundtrips() {
+        let t = Ticket::new_composite(addr(), [7; 32], Some([8; 32]));
+        assert_eq!(t.version, 2);
+        let back = Ticket::from_str(&t.to_string()).unwrap();
+        assert_eq!(back.sign_pin(), Some(([7; 32], true)));
+        assert_eq!(back.pqc_fp_algo & FP_ENC, FP_ENC);
+        let v1 = Ticket::from_str(&Ticket::new(addr(), Some([7; 32]), None).to_string()).unwrap();
+        assert_eq!((v1.version, v1.sign_pin()), (1, Some(([7; 32], false))));
+        assert_eq!(Ticket::new(addr(), None, None).sign_pin(), None);
+    }
+
+    #[test]
+    fn inconsistent_composite_bits_are_refused() {
+        // A v1 ticket with the composite bit.
+        let mut t = Ticket::new(addr(), Some([7; 32]), None);
+        t.pqc_fp_algo |= FP_SIGN_COMPOSITE;
+        assert!(Ticket::from_str(&t.to_string()).is_err());
+        // v2: unknown bit, and composite without a signing fingerprint.
+        let mut u = Ticket::new_composite(addr(), [7; 32], None);
+        u.pqc_fp_algo |= 0x40;
+        assert!(Ticket::from_str(&u.to_string()).is_err());
+        let mut w = Ticket::new_composite(addr(), [7; 32], None);
+        w.pqc_fp_algo = FP_SIGN_COMPOSITE;
+        assert!(Ticket::from_str(&w.to_string()).is_err());
+        // Versions other than 1 and 2.
+        let mut x = Ticket::new(addr(), None, None);
+        x.version = 3;
+        assert!(Ticket::from_str(&x.to_string()).is_err());
+    }
+
     fn encode_ticket(body: &[u8]) -> String {
         let checksum = CRC_ISO.checksum(body);
         let mut payload = body.to_vec();

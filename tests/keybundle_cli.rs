@@ -366,9 +366,15 @@ fn keybundle_v2_migration_full_circle() {
     assert!(String::from_utf8_lossy(&out.stdout).contains(&fp2), "pin did not move");
     // Replaying the statement fails: the pin is no longer the v1 one.
     assert!(!accept().status.success(), "statement replayed");
-    // Authz by handle is refused for a v2 contact (P2P still uses ML-DSA).
+    // Authz by handle works for a v2 contact (it targets the composite
+    // fingerprint, which v4 handshakes present) and says the old ML-DSA
+    // grant, if any, is separate.
+    let out = nkct(&["--keyring-cmd", "authorize", "--keybundle-handle", "alice", "--pairing-grant", "shell", "--key-dir", &b]);
+    assert!(out.status.success(), "authorize: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&fp2), "grant must target the composite fingerprint");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("separate"));
     let out = nkct(&["--keyring-cmd", "revoke", "--keybundle-handle", "alice", "--key-dir", &b]);
-    assert!(!out.status.success(), "revoke by v2 handle must be refused");
+    assert!(out.status.success(), "revoke: {}", String::from_utf8_lossy(&out.stderr));
 
     let input = format!("{dir}/in.txt");
     fs::write(&input, "v2 full circle").unwrap();

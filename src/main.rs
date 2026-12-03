@@ -354,6 +354,15 @@ struct Args {
     #[arg(long, help = "Disable Iroh relay (only direct connections)")]
     no_relay: bool,
 
+    /// P2P: authenticate with the keyring's composite identity
+    /// (`gen-my-key --key-algo tri-id`, picked by `--keybundle-handle`, default
+    /// `me`): Ed25519 AND ML-DSA-87 must both verify. Only the v4 handshake
+    /// carries it. A server with it hands out a version-2 ticket that pins the
+    /// composite fingerprint (older clients cannot read it); its ML-DSA
+    /// identity, if it has one, still answers v1 tickets and v3 peers.
+    #[arg(long)]
+    tri_id: bool,
+
     /// P2P: speak only the v4 handshake (ML-KEM-1024 key exchange). A server
     /// refuses peers that offer only the older v3 handshake (ML-KEM-768 or
     /// --kem-algo); a client does not offer v3. Without it, new peers use v4
@@ -993,6 +1002,18 @@ async fn async_main() -> anyhow::Result<()> {
         )?;
     }
 
+    if args.tri_id {
+        if !matches!(operation, Operation::Listen | Operation::Connect) {
+            anyhow::bail!("--tri-id applies to P2P (--serve-* / --connect)");
+        }
+        load_tri_identity_for_p2p(
+            args.keyring_db.as_deref(),
+            args.keybundle_handle.as_deref(),
+            &mut config,
+            &mut passphrase,
+        )?;
+    }
+
     // Consume a recipient KeyBundle for encryption: verify it against the pinned
     // owner fingerprint, enforce expiry on the key(s) this mode will use, and
     // stage the raw encryption key bytes for in-memory injection into the
@@ -1303,6 +1324,7 @@ async fn async_main() -> anyhow::Result<()> {
         && config.signing_privkey.is_none()
         && config.signing_privkey_pem.is_none()
         && config.signing_pubkey.is_none()
+        && config.tri_identity.is_none()
     {
         eprintln!("WARNING: --allow-unauth is false (default) and no signing keys are provided.");
         eprintln!(
@@ -1848,6 +1870,59 @@ fn keyring_automatch_p2p(
         hex::encode(&rec.fingerprint[..8])
     );
     config.signing_privkey_pem = Some(pem);
+    *passphrase = Some(pass);
+    Ok(())
+}
+
+/// `--tri-id`: unlock the keyring's composite identity for P2P handshakes.
+/// Unlike the ML-DSA auto-match this was asked for explicitly, so a missing
+/// identity is an error. The identity is `--keybundle-handle` when it holds
+/// one, else `"me"`; the passphrase already typed for the ML-DSA identity is
+/// reused.
+fn load_tri_identity_for_p2p(
+    keyring_db: Option<&str>,
+    handle: Option<&str>,
+    config: &mut CryptoConfig,
+    passphrase: &mut Option<Zeroizing<String>>,
+) -> anyhow::Result<()> {
+    use nkct::keyring::{KeyringStore, TRI_ID_ALGO};
+    let db = keyring_db_path(keyring_db, Some(&config.key_dir));
+    if !db.exists() {
+        anyhow::bail!("--tri-id: no keyring at {}", db.display());
+    }
+    let store =
+        KeyringStore::open(&db).map_err(|e| anyhow::anyhow!("open keyring {db:?}: {e}"))?;
+    let has = |h: &str| -> anyhow::Result<bool> {
+        Ok(store.get_tri_public(h).map_err(|e| anyhow::anyhow!("{e}"))?.is_some())
+    };
+    let label = handle.unwrap_or("me");
+    let identity = if has(label)? {
+        label
+    } else if has("me")? {
+        "me"
+    } else {
+        anyhow::bail!(
+            "--tri-id: keyring {} has no composite identity under {label:?} or \"me\" — create one \
+             with --keyring-cmd gen-my-key --key-algo {TRI_ID_ALGO}",
+            db.display()
+        );
+    };
+    let pass = match passphrase.clone() {
+        Some(p) => p,
+        None => {
+            eprintln!("Keyring passphrase for {identity:?} (P2P composite identity):");
+            nkct::utils::get_masked_passphrase()
+                .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?
+        }
+    };
+    let sk = store
+        .unlock_tri_identity(identity, &pass)
+        .map_err(|e| anyhow::anyhow!("{identity}:{TRI_ID_ALGO}: {e}"))?;
+    eprintln!(
+        "[nkct] keyring: unlocked {identity}:{TRI_ID_ALGO} as P2P identity (composite {}…)",
+        hex::encode(&sk.public().fingerprint()[..8])
+    );
+    config.tri_identity = Some(nkct::composite_sig::SharedTriSecret(std::sync::Arc::new(sk)));
     *passphrase = Some(pass);
     Ok(())
 }
@@ -2640,17 +2715,18 @@ fn resolve_authz_fp(
             .get(handle)
             .map_err(|e| anyhow::anyhow!("keyring lookup {handle:?}: {e}"))?
             .ok_or_else(|| anyhow::anyhow!("keyring has no contact {handle:?}"))?;
-        // Grants are matched against the P2P handshake identity, which is
-        // still the ML-DSA-65 key. A v2 contact's pin is the composite
-        // fingerprint, which no handshake presents: granting to it does
-        // nothing, and revoking by it would leave the real grant in place.
+        // Grants are matched against the identity the peer authenticates
+        // with. A v2 contact's pin is its composite fingerprint, which the v4
+        // handshake presents when the peer runs with --tri-id. If the peer
+        // still connects with its ML-DSA key, that key's fingerprint is a
+        // separate grant (--recipient-fingerprint).
         if nkct::keybundle::bundle_version(&entry.bundle).ok()
             == Some(nkct::keybundle::BUNDLE_VERSION_TRI)
         {
-            anyhow::bail!(
-                "{handle:?} is pinned to a composite (v2) identity, but P2P still authenticates \
-                 with the ML-DSA-65 key — pass that key's fingerprint with \
-                 --recipient-fingerprint <64-hex> instead of --keybundle-handle"
+            eprintln!(
+                "note: {handle:?} is a composite (v2) identity: this applies to v4 handshakes \
+                 where the peer uses --tri-id. A grant to its old ML-DSA fingerprint, if any, \
+                 is separate (--recipient-fingerprint)."
             );
         }
         Ok(entry.fingerprint)

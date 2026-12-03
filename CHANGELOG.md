@@ -18,6 +18,13 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **P2P の認証に 3 鍵の複合 ID を使えるようにした（`--tri-id`）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 5 段目の後半）。
+  v4 ハンドシェイクで、開始側・応答側とも複合 ID（Ed25519 ‖ ML-DSA-87）で署名し、両方が通らないと受け付けない。
+  ID の種類はフラグ（#5 bit2 / #10 bit1）で示し、どちらを要求するかは検証側の pin が決める。
+  複合 ID の指紋は **ticket version 2** で運ぶ（v1 にビットを足すと、旧いクライアントが黙って pin なしで接続するため）。
+  v2 の ticket で pin したクライアントは、v3 への後退や ML-DSA の ID を拒否する。ML-DSA の ID を併せ持つサーバは、
+  相手が pin した方で応答する。keyring の `authorize` / `revoke` で、v2 の束で登録した相手を handle で指定できるようにした
+  （#114 で入れた拒否を外した）。ペアリングは引き続き ML-DSA の ID を使う。
 - **P2P ハンドシェイク v4: 鍵交換を ML-KEM-1024 にした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 5 段目の前半）。
   chat・file・shell・fwd・scp・pairing の各 ALPN に v4 版（`nkct/chat/3`・`nkct/file/4`・`nkct/shell/3`・`nkct/fwd/3`・`nkct/scp/4`・
   `nkct/pairing/2`）を足した。v4 はエフェメラル ML-KEM を `--kem-algo` によらず ML-KEM-1024 にし、古典側の ECDH を

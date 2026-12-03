@@ -263,6 +263,18 @@ impl TriPublicKey {
     }
 }
 
+/// A [`TriSecretKey`] shared by reference, for configuration that is cloned
+/// per connection (`CryptoConfig::tri_identity`). `Debug` never prints key
+/// material.
+#[derive(Clone)]
+pub struct SharedTriSecret(pub std::sync::Arc<TriSecretKey>);
+
+impl std::fmt::Debug for SharedTriSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedTriSecret({})", hex::encode(self.0.public().fingerprint()))
+    }
+}
+
 /// The private half of a three-key identity. Every secret is zeroized on drop.
 pub struct TriSecretKey {
     ed25519: Zeroizing<[u8; 32]>,
