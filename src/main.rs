@@ -319,8 +319,13 @@ struct Args {
     #[arg(long, default_value = "AES-256-GCM")]
     aead_algo: String,
 
-    #[arg(long, default_value = "ML-KEM-768", value_parser = nkct::backend::ML_KEM_ALGOS)]
-    kem_algo: String,
+    /// ML-KEM parameter set. Without it: new keys are ML-KEM-1024 (the
+    /// highest level, CNSA 2.0); encryption takes the set from the
+    /// recipient's key and decryption from the file; a KeyBundle binds the
+    /// key it finds; the P2P handshake stays at ML-KEM-768 so it keeps
+    /// talking to existing peers (it has no negotiation).
+    #[arg(long, value_parser = nkct::backend::ML_KEM_ALGOS)]
+    kem_algo: Option<String>,
 
     #[arg(long, default_value = "ML-DSA-65", value_parser = nkct::backend::ML_DSA_ALGOS)]
     dsa_algo: String,
@@ -905,7 +910,10 @@ async fn async_main() -> anyhow::Result<()> {
     config.signature_file = args.signature;
     config.digest_algo = args.digest_algo;
     config.aead_algo = args.aead_algo;
-    config.pqc_kem_algo = args.kem_algo;
+    config.pqc_kem_algo_explicit = args.kem_algo.is_some();
+    config.pqc_kem_algo = args.kem_algo.clone().unwrap_or_else(|| {
+        if args.gen_enc_key { KEYGEN_KEM_DEFAULT } else { P2P_KEM_DEFAULT }.to_string()
+    });
     config.pqc_dsa_algo = args.dsa_algo;
 
     // Keyring auto-match (GPG-style): a `--decrypt` with no explicit private-key
@@ -1449,6 +1457,33 @@ fn parse_fingerprint_hex(s: &str) -> anyhow::Result<[u8; 32]> {
 /// Load a PEM public key file and return the raw algorithm bytes (SPKI
 /// unwrapped). Used for ML-KEM ek and the ML-DSA identity pub — the same raw
 /// form the KeyBundle stores and the fingerprint hashes.
+/// ML-KEM level for new encryption keys when `--kem-algo` is not given.
+const KEYGEN_KEM_DEFAULT: &str = "ML-KEM-1024";
+/// ML-KEM level everywhere else `--kem-algo` is read without being given:
+/// in practice the P2P handshake, which has no negotiation, so it stays at
+/// the level existing peers use until the new ALPN (Phase 1 step 5).
+const P2P_KEM_DEFAULT: &str = "ML-KEM-768";
+
+/// Load an ML-KEM public key file. With `want`, the key must be that
+/// parameter set; without, the set is taken from the key's OID and length.
+fn load_mlkem_pub(path: &str, want: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let pem = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("read public key {path}: {e}"))?;
+    let der = nkct::utils::unwrap_from_pem(&pem, "PUBLIC KEY")?;
+    let candidates: Vec<&str> = match want {
+        Some(a) => vec![a],
+        None => nkct::backend::ML_KEM_ALGOS.to_vec(),
+    };
+    for algo in candidates {
+        if let Ok(k) = nkct::utils::unwrap_pqc_pub_from_spki(&der, algo) {
+            if nkct::backend::mlkem_ek_len(algo) == Some(k.len()) {
+                return Ok(k);
+            }
+        }
+    }
+    anyhow::bail!("{path} is not an {} public key", want.unwrap_or("ML-KEM"))
+}
+
 fn load_raw_pqc_pub(path: &str, algo: &str) -> anyhow::Result<Vec<u8>> {
     let pem = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("read public key {path}: {e}"))?;
@@ -1827,7 +1862,7 @@ fn keyring_bundle_keys(
     key_dir: &str,
     label: &str,
     mode: CryptoMode,
-    kem_algo: &str,
+    kem_algo: Option<&str>,
     passphrase: Option<Zeroizing<String>>,
 ) -> anyhow::Result<KeyringBundleKeys> {
     use nkct::keyring::KeyringStore;
@@ -1877,7 +1912,7 @@ fn keyring_bundle_keys_tri(
     key_dir: &str,
     label: &str,
     mode: CryptoMode,
-    kem_algo: &str,
+    kem_algo: Option<&str>,
 ) -> anyhow::Result<(nkct::composite_sig::TriSecretKey, Vec<BundleEncKey>)> {
     use nkct::keyring::{KeyringStore, TRI_ID_ALGO};
 
@@ -1962,9 +1997,28 @@ fn enc_slot_records(
     db: &std::path::Path,
     identity: &str,
     mode: CryptoMode,
-    kem_algo: &str,
+    kem_algo: Option<&str>,
 ) -> anyhow::Result<Vec<(u8, String, nkct::keyring::MyIdentityRecord)>> {
     use nkct::keybundle::{KEY_USAGE_ENC, KEY_USAGE_HYBRID};
+    // Without --kem-algo, bind the identity's strongest ML-KEM key.
+    let kem_algo: String = match kem_algo {
+        Some(a) => a.to_string(),
+        None => {
+            let mut found = None;
+            for a in ["ML-KEM-1024", "ML-KEM-768", "ML-KEM-512"] {
+                if store
+                    .get_my_identity(identity, "enc", a)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .is_some()
+                {
+                    found = Some(a);
+                    break;
+                }
+            }
+            found.unwrap_or(KEYGEN_KEM_DEFAULT).to_string()
+        }
+    };
+    let kem_algo = kem_algo.as_str();
     let slots: Vec<(u8, String)> = match mode {
         CryptoMode::PQC => vec![(KEY_USAGE_ENC, kem_algo.to_string())],
         CryptoMode::ECC => vec![(KEY_USAGE_HYBRID, "P-256".to_string())],
@@ -2728,7 +2782,7 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
             &key_dir,
             handle,
             mode,
-            &args.kem_algo,
+            args.kem_algo.as_deref(),
         )?;
         let keys: Vec<_> = enc_keys
             .into_iter()
@@ -2776,9 +2830,9 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
                 let mut keys: Vec<(u8, Vec<u8>, u64, Option<u64>)> = Vec::new();
                 match mode {
                     CryptoMode::PQC => {
-                        let ek = load_raw_pqc_pub(
+                        let ek = load_mlkem_pub(
                             &format!("{key_dir}/public_enc_pqc.key"),
-                            &args.kem_algo,
+                            args.kem_algo.as_deref(),
                         )?;
                         keys.push((KEY_USAGE_ENC, ek, created_at, expires_at));
                     }
@@ -2787,9 +2841,9 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
                         keys.push((KEY_USAGE_HYBRID, der, created_at, expires_at));
                     }
                     CryptoMode::Hybrid => {
-                        let ek = load_raw_pqc_pub(
+                        let ek = load_mlkem_pub(
                             &format!("{key_dir}/public_enc_hybrid_mlkem.key"),
-                            &args.kem_algo,
+                            args.kem_algo.as_deref(),
                         )?;
                         keys.push((KEY_USAGE_ENC, ek, created_at, expires_at));
                         let der =
@@ -2798,9 +2852,9 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
                     }
                     #[cfg(feature = "experimental-hqc")]
                     CryptoMode::Multi => {
-                        let ek = load_raw_pqc_pub(
+                        let ek = load_mlkem_pub(
                             &format!("{key_dir}/public_enc_multi_mlkem.key"),
-                            &args.kem_algo,
+                            args.kem_algo.as_deref(),
                         )?;
                         keys.push((KEY_USAGE_ENC, ek, created_at, expires_at));
                         let der =
@@ -2824,7 +2878,7 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
                     &key_dir,
                     handle,
                     mode,
-                    &args.kem_algo,
+                    args.kem_algo.as_deref(),
                     None,
                 )?;
                 let keys = kb
@@ -2864,7 +2918,7 @@ fn build_keybundle_bytes(
     handle: &str,
     signing_priv: Option<&str>,
     signing_pub: Option<&str>,
-    kem_algo: &str,
+    kem_algo: Option<&str>,
     keyring_db: Option<&str>,
     passphrase: Option<Zeroizing<String>>,
 ) -> anyhow::Result<(Vec<u8>, [u8; 32])> {
@@ -2891,7 +2945,7 @@ fn build_keybundle_bytes(
                 match mode {
                     CryptoMode::PQC => {
                         let ek =
-                            load_raw_pqc_pub(&format!("{key_dir}/public_enc_pqc.key"), kem_algo)?;
+                            load_mlkem_pub(&format!("{key_dir}/public_enc_pqc.key"), kem_algo)?;
                         keys.push((KEY_USAGE_ENC, ek, created_at, None));
                     }
                     CryptoMode::ECC => {
@@ -2899,7 +2953,7 @@ fn build_keybundle_bytes(
                         keys.push((KEY_USAGE_HYBRID, der, created_at, None));
                     }
                     CryptoMode::Hybrid => {
-                        let ek = load_raw_pqc_pub(
+                        let ek = load_mlkem_pub(
                             &format!("{key_dir}/public_enc_hybrid_mlkem.key"),
                             kem_algo,
                         )?;
@@ -2989,7 +3043,7 @@ async fn run_copy_bundle(mut config: CryptoConfig, mode: CryptoMode) -> anyhow::
         &handle,
         config.signing_privkey.as_deref(),
         config.signing_pubkey.as_deref(),
-        &config.pqc_kem_algo,
+        config.pqc_kem_algo_explicit.then_some(config.pqc_kem_algo.as_str()),
         config.keyring_db.as_deref(),
         config.passphrase.clone(),
     )?;

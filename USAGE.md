@@ -32,7 +32,7 @@
 nkct --mode pqc --gen-sign-key --key-dir keys
 #   → keys/private_sign_pqc.key , keys/public_sign_pqc.key
 
-# 暗号化鍵ペア（ML-KEM-768）— 暗号化の受信者鍵に使う
+# 暗号化鍵ペア（既定 ML-KEM-1024）— 暗号化の受信者鍵に使う
 nkct --mode pqc --gen-enc-key --key-dir keys
 #   → keys/private_enc_pqc.key , keys/public_enc_pqc.key
 ```
@@ -49,7 +49,7 @@ nkct --mode pqc --gen-enc-key --key-dir keys
 
 ```bash
 nkct --keyring-cmd gen-my-key --key-algo ML-DSA-65 --key-dir keys   # 署名 identity
-nkct --keyring-cmd gen-my-key --key-algo ML-KEM-768 --key-dir keys  # 暗号化鍵
+nkct --keyring-cmd gen-my-key --key-algo ML-KEM-1024 --key-dir keys  # 暗号化鍵
 # hybrid にするなら P-256 も（enc/sign 両用のため役割を指定）
 nkct --keyring-cmd gen-my-key --key-algo P-256 --key-role enc --key-dir keys
 ```

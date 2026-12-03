@@ -161,6 +161,10 @@ pub struct CryptoConfig {
     pub digest_algo: String,
     pub aead_algo: String,
     pub pqc_kem_algo: String,
+    /// Whether `pqc_kem_algo` was chosen by the user (`--kem-algo`) rather
+    /// than defaulted. When not, code that can read the level from a key
+    /// (KeyBundle building) does so instead of enforcing the default.
+    pub pqc_kem_algo_explicit: bool,
     pub pqc_dsa_algo: String,
     pub use_parallel: bool,
     pub is_recursive: bool,
@@ -356,6 +360,7 @@ impl Default for CryptoConfig {
             digest_algo: "SHA3-512".to_string(),
             aead_algo: "AES-256-GCM".to_string(),
             pqc_kem_algo: "ML-KEM-768".to_string(),
+            pqc_kem_algo_explicit: false,
             pqc_dsa_algo: "ML-DSA-65".to_string(),
             use_parallel: false,
             is_recursive: false,
