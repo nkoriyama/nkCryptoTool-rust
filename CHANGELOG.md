@@ -67,6 +67,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **`--mode ecc` での暗号化と署名を、既定で拒否するようにした**（互換性に影響する変更）。出力が P-256 だけで守られ、
+  耐量子の層がないため。NSA の 2026-12-02 の勧告と、256 ビット楕円曲線が想定より弱い可能性があるという見方を受けた。
+  これまでは警告を出すだけだった（#107）。ECC だけの出力がどうしても必要なときは `--allow-classical-only` を付ける
+  （付けても警告は出る）。既存の ECC ファイルの復号・検証、ECC の鍵生成と KeyBundle 生成は、従来どおり警告だけで動く。
+  他のモード（pqc / hybrid / multi）、P2P、MLS は P-256 を ML-KEM / ML-DSA と組み合わせているので影響しない。
 - **新しく作る ML-KEM の暗号化鍵の既定を ML-KEM-768 から ML-KEM-1024 にした**（CNSA 2.0 の水準。[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) §8-7）。
   `--gen-enc-key`（pqc / hybrid / multi）は `--kem-algo` を省くと 1024 で作る。既存の 768 の鍵はそのまま使える:
   暗号化は受信者の鍵の長さから、復号はファイルのヘッダから方式を決め、鍵ファイルから KeyBundle を作るときも

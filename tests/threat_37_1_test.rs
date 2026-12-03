@@ -71,7 +71,7 @@ fn test_threat_37_1_tampered_ciphertext_leaves_no_temp_file() {
     let fp = make_bundle(&bin, key_dir, &bundle);
     Command::new(&bin)
         .args([
-            "--mode", "ecc", "--encrypt",
+            "--mode", "ecc", "--encrypt", "--allow-classical-only",
             "--recipient-keybundle", &bundle,
             "--recipient-fingerprint", &fp,
             "--key-dir", key_dir,
@@ -151,7 +151,7 @@ fn test_threat_37_1_normal_decryption_regression() {
     let fp = make_bundle(&bin, key_dir, &bundle);
     Command::new(&bin)
         .args([
-            "--mode", "ecc", "--encrypt",
+            "--mode", "ecc", "--encrypt", "--allow-classical-only",
             "--recipient-keybundle", &bundle,
             "--recipient-fingerprint", &fp,
             "--key-dir", key_dir,
