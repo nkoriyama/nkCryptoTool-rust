@@ -268,6 +268,13 @@ okm  = HKDF-SHA3-256(ikm, salt, info = "<新ラベル>")
     互換の制約がなかったため）。v3 は P-256 のまま。rustcrypto バックエンドに `p384` 0.14（ECDH のみ）を足した。
 - **上限**: 一律 8192B の `read_vec` を、フィールドごとに明示した上限を取る形に変える（例 `read_vec_max(stream, max)`）。
   HQC-192 の ct は 8,978B なので、一律の上限のままでは収まらない。
+- **2026-12-03 実施（Phase 2、実験機能）**: feature `experimental-hqc` のビルド同士で、v4 に HQC-192 を加えた v4+HQC を使う。
+  ALPN は `+hqc1` を付けた 6 本（`nkct/shell/3+hqc1` など。HQC の形式が変わったら番号を上げる）。開始側がエフェメラル
+  HQC ek を #4b、応答側が HQC ct を #9b として #4 / #9 の直後に送り、transcript にもその順で積む。
+  `ikm = ss_ecdh ‖ ss_mlkem ‖ ss_hqc`、署名コンテキスト `nkct-handshake-iroh-v2-hqc1`・KDF ラベル `nk-auth-v4-hqc1`。
+  ct の読み取りだけ `read_vec_max` で 8,978 B を許す。機能なしのビルドは `+hqc1` を登録も提示もしないので、自動で v4 に戻る。
+  **FIPS 207 のドラフトを待つという当初の条件は満たしていない**: ユーザーの判断で、ワイヤ形式の互換を約束しない
+  実験機能として前倒しした。Pi 4 での接続時間はまだ測っていない。
 - **コスト**: 接続ごとの HQC 鍵生成・encapsulate・decapsulate と、送受信量の増分
   （HQC-192 で往復 +13.5 KB）。Pi 4 での実測が要る（§7 Phase 0）。
 
@@ -482,6 +489,7 @@ Pi 4 での接続時間の判断を待つ必要がなく、ID の移行も1回�
 - **Phase 2 を Phase 1 の完了を待たずに始める。** まず feature `experimental-hqc` の中で、ファイル暗号化（strategy 4）だけを
   `hqc-kem` 0.1.0-rc.0 で実装する。FIPS 207 が確定したら、ワイヤ形式が変わることを前提にする（実験フラグなので互換は約束しない）。
   P2P ハンドシェイクへ入れるのは、FIPS 207 のドラフトが出てからにする。
+  - **2026-12-03**: P2P の鍵交換にも、実験機能として HQC-192 を加えた（§3.2）。
   - **2026-12-02 着手**: `--mode multi`（strategy 4）を実装した。P-256・ML-KEM・HQC-192 の3つで、
     KDF の salt はヘッダ全体の SHA3-256（§3.1）。鍵は鍵ファイルのみで、keyring・pairing・ALPN には入れていない。
 - **強度の引き上げ（CIRG の「最高の強度レベルを選ぶ」）は、単独の既定値変更ではなく Phase 1 に含める**（§8-7）。

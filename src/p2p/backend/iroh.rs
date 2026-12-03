@@ -13,6 +13,22 @@ use std::str::FromStr;
 // `crate::p2p::backend::iroh` once that module is introduced (step 3).
 // ---------------------------------------------------------------------------
 
+/// The experimental v4+HQC ALPNs this build serves: all six with the
+/// `experimental-hqc` feature, none without.
+fn experimental_hqc_protocols() -> Vec<crate::p2p::P2pProtocol> {
+    #[cfg(feature = "experimental-hqc")]
+    {
+        crate::network::HANDSHAKE_ALPN_HQC
+            .iter()
+            .map(|(_, h)| crate::p2p::P2pProtocol(h))
+            .collect()
+    }
+    #[cfg(not(feature = "experimental-hqc"))]
+    {
+        Vec::new()
+    }
+}
+
 fn peer_addr_from_iroh(addr: &iroh::EndpointAddr) -> crate::p2p::PeerAddr {
     // iroh 1.0 collapses relay URL + direct socket addrs into a single
     // `addrs: BTreeSet<TransportAddr>`; split them back out for `PeerAddr`.
@@ -642,7 +658,11 @@ impl IrohEndpoint {
         // v4 handshake ALPNs first: the accepting side picks the first of its
         // ALPNs that the client offered, so a new client (which offers v4 and
         // v3) gets v4 and an old one (v3 only) still gets v3.
-        let mut builder = preset_builder.alpns(vec![
+        // Experimental v4+HQC variants first, so two experimental builds pick
+        // them; everyone else never offers them and falls through to v4 / v3.
+        let mut alpns: Vec<Vec<u8>> =
+            experimental_hqc_protocols().iter().map(|p| p.0.to_vec()).collect();
+        alpns.extend([
             crate::network::ALPN_CHAT_V4.to_vec(),
             crate::network::ALPN_FILE_V4.to_vec(),
             crate::network::ALPN_SHELL_V4.to_vec(),
@@ -658,6 +678,7 @@ impl IrohEndpoint {
             crate::network::ALPN_SCP.to_vec(),
             crate::network::ALPN_PAIRING.to_vec(),
         ]);
+        let mut builder = preset_builder.alpns(alpns);
 
         // QUIC per-stream flow control. iroh's default stream receive window
         // (1.25 MB) is tuned for ~100 Mbit/s at 100 ms RTT; a higher-bandwidth or
@@ -729,7 +750,8 @@ impl IrohEndpoint {
             .await
             .map_err(|e| CryptoError::Parameter(e.to_string()))?;
 
-        let protocols = vec![
+        let mut protocols: Vec<crate::p2p::P2pProtocol> = experimental_hqc_protocols();
+        protocols.extend([
             crate::p2p::P2pProtocol(crate::network::ALPN_CHAT_V4),
             crate::p2p::P2pProtocol(crate::network::ALPN_FILE_V4),
             crate::p2p::P2pProtocol(crate::network::ALPN_SHELL_V4),
@@ -744,7 +766,7 @@ impl IrohEndpoint {
             crate::p2p::P2pProtocol(crate::network::ALPN_FWD),
             crate::p2p::P2pProtocol(crate::network::ALPN_SCP),
             crate::p2p::P2pProtocol(crate::network::ALPN_PAIRING),
-        ];
+        ]);
         let mut ep = Self::from_endpoint(endpoint, protocols);
         // Relay is in use unless explicitly disabled (test mode or `--no-relay`).
         // A custom `--relay-url` and the n0 default both count as enabled.

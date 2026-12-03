@@ -189,6 +189,10 @@ nkct --mode multi --decrypt --key-dir keys --output-file plain.txt secret.enc
 - multi の束は hybrid の送信者にもそのまま使える（ML-KEM と P-256 の鍵を使い、HQC の鍵は
   読み飛ばす）。これは以前のリリースの nkct でも同じ。
 - 鍵ファイルの OID は `hqc-kem` crate の仮の値（`2.16.840.1.101.3.4.4.5`）で、正式な OID ではない。
+- **P2P でも HQC を使う**: このビルド同士の P2P 接続は、鍵交換に HQC-192 を加えた v4+HQC（P-384 + ML-KEM-1024 +
+  HQC-192、ALPN `nkct/shell/3+hqc1` など）で自動的につながる。接続時に `handshake v4+HQC (experimental)` と表示される。
+  相手がこの機能なしのビルドなら v4 に戻る。HQC の形式が変わったら ALPN の `+hqc1` を上げるので、形式の違うビルド
+  同士が誤ってつながることはない。1 接続あたり往復で約 13.5 KB 増える。
 
 ---
 
