@@ -18,6 +18,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **PQFS の prekey と受信者の束（NKB）を、3 鍵の複合 ID で署名できるようにした（`--prekey-cmd … --tri-id`）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 6 段目の後半）。
+  受信者の束は version 2 になり、持ち主は複合 ID、自己署名は 3 つすべて（Ed25519・ML-DSA-87・SLH-DSA）が必要。
+  送信者が pin する指紋は複合 ID の指紋になる（v1 の束の pin は引き継がれない）。prekey は 1 つずつ Ed25519 ‖ ML-DSA-87 で
+  署名し（約 5.9 KB。受信箱サーバの 1 つあたり 8 KiB の上限に収まるので、サーバの更新は要らない）、送信者は束の ID の種類で検証する。
+  prekey のストアは署名した ID の種類を記録し、種類を混ぜると拒否する（切り替えは新しいストアで始める）。
+  `--prekey-cmd` のヘルプにあった、古いサブコマンドの一覧も直した。
 - **ペアリングでも 3 鍵の複合 ID を使えるようにした（`--serve-pairing` / `--copy-bundle` に `--tri-id`）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 6 段目の前半）。
   v4 ハンドシェイク（`nkct/pairing/2`）で複合 ID どうしが認証し、クライアントは自分の複合 ID の v2 の束を送る。
   サーバは束を、接続時に認証した ID の指紋に対して検証する（ML-DSA の ID なら v1 の束、複合 ID なら v2 の束しか通らない）。

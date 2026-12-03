@@ -509,8 +509,11 @@ struct Args {
     // One-Time Prekey flags (PQ-FS for the one-shot / inbox-async
     // path; see PQFS_DESIGN.md). Gated behind `--features mls`.
     // -------------------------------------------------------------
-    /// One-Time Prekey subcommand: `generate`, `list`, or `revoke`.
-    #[arg(long, help = "One-Time Prekey subcommand (generate|list|revoke)")]
+    /// One-Time Prekey subcommand: `generate`, `list`, `revoke`,
+    /// `init-identity`, `publish`, `maintain`, `seal`, or `recv`. With
+    /// `--tri-id` the prekeys and the recipient bundle are signed by the
+    /// keyring's composite identity instead of `--signing-privkey`.
+    #[arg(long, help = "One-Time Prekey subcommand (generate|list|revoke|init-identity|publish|maintain|seal|recv)")]
     prekey_cmd: Option<String>,
 
     /// SQLCipher database holding prekey private keys. Defaults to
@@ -3187,6 +3190,54 @@ async fn run_copy_bundle(mut config: CryptoConfig, mode: CryptoMode) -> anyhow::
     Ok(())
 }
 
+/// The identity that signs prekeys and the recipient bundle, owned.
+#[cfg(feature = "mls")]
+enum PrekeySignerOwned {
+    MlDsa(Zeroizing<Vec<u8>>),
+    Composite(nkct::composite_sig::TriSecretKey),
+}
+
+#[cfg(feature = "mls")]
+impl PrekeySignerOwned {
+    fn as_signer(&self) -> nkct::prekey::PrekeySigner<'_> {
+        match self {
+            Self::MlDsa(sk) => nkct::prekey::PrekeySigner::MlDsa(sk),
+            Self::Composite(sk) => nkct::prekey::PrekeySigner::Composite(sk),
+        }
+    }
+}
+
+/// The prekey signing identity: the keyring's composite identity with
+/// `--tri-id` (prekeys get Online composite signatures, the bundle is v2),
+/// else the ML-DSA-65 key file `--signing-privkey` as before.
+#[cfg(feature = "mls")]
+fn load_prekey_signer(
+    args: &Args,
+    passphrase: &Zeroizing<String>,
+    what: &str,
+) -> anyhow::Result<PrekeySignerOwned> {
+    if args.tri_id {
+        let mut config = nkct::config::CryptoConfig::default();
+        config.key_dir = args.key_dir.clone().unwrap_or_else(|| "keys".to_string());
+        let mut pass = Some(passphrase.clone());
+        load_tri_identity_for_p2p(
+            args.keyring_db.as_deref(),
+            args.keybundle_handle.as_deref(),
+            &mut config,
+            &mut pass,
+        )?;
+        let shared = config.tri_identity.expect("loaded above");
+        let sk = std::sync::Arc::try_unwrap(shared.0)
+            .map_err(|_| anyhow::anyhow!("composite identity is shared"))?;
+        return Ok(PrekeySignerOwned::Composite(sk));
+    }
+    let path = args
+        .signing_privkey
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--signing-privkey (or --tri-id) is required for {what}"))?;
+    Ok(PrekeySignerOwned::MlDsa(load_raw_dsa_priv(path, passphrase)?))
+}
+
 /// One-Time Prekey maintenance (PQFS_DESIGN.md phase 1): `generate`,
 /// `list`, `revoke`. Purely local — no network endpoint needed. The
 /// prekey private keys live in their own SQLCipher DB, unlocked by the
@@ -3240,19 +3291,16 @@ async fn run_prekey_command(args: Args) -> anyhow::Result<()> {
             if count == 0 || count > MAX_PREKEY_BATCH {
                 anyhow::bail!("--prekey-count must be between 1 and {MAX_PREKEY_BATCH}");
             }
-            let signing_path = args
-                .signing_privkey
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("--signing-privkey is required for prekey generate"))?;
             // The at-rest passphrase doubles as the signing-key passphrase,
             // matching this tool's single-secret (NK_PASSPHRASE) convention.
             // An unencrypted key ignores it; a key under a *different*
             // passphrase fails loudly at decrypt rather than silently.
-            let dsa_priv = load_raw_dsa_priv(signing_path, &passphrase)?;
+            let signer = load_prekey_signer(&args, &passphrase, "prekey generate")?;
+            store.check_signer_kind(signer.as_signer().kind())?;
             // Reserve ids from the persistent monotonic counter so a batch
             // never reuses an id, even after the pool was fully drained.
             let start_id = store.reserve_ids(count)?;
-            let batch = prekey::generate(count, start_id, &dsa_priv)?;
+            let batch = prekey::generate_with(count, start_id, &signer.as_signer())?;
             let mut bundle = Vec::new();
             for g in &batch {
                 store.insert(g.signed.prekey_id, g.xwing_priv.as_ref())?;
@@ -3388,10 +3436,6 @@ async fn run_prekey_init_identity(
         .inbox_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("--inbox-url <ticket> is required for init-identity"))?;
-    let signing_path = args
-        .signing_privkey
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("--signing-privkey is required for init-identity"))?;
 
     if store.load_identity()?.is_some() {
         anyhow::bail!(
@@ -3404,7 +3448,7 @@ async fn run_prekey_init_identity(
     if count == 0 || count > MAX_PREKEY_BATCH {
         anyhow::bail!("--prekey-count must be between 1 and {MAX_PREKEY_BATCH}");
     }
-    let dsa_priv = load_raw_dsa_priv(signing_path, passphrase)?;
+    let signer = load_prekey_signer(args, passphrase, "this prekey command")?;
 
     // Generate + persist the long-term static key.
     let static_pk = store.generate_identity()?;
@@ -3415,11 +3459,16 @@ async fn run_prekey_init_identity(
     let node_id = endpoint.local_id().to_bytes();
 
     // Stock and publish the initial prekey batch.
-    let bundle = generate_and_store(store, &dsa_priv, count)?;
+    let bundle = generate_and_store(store, &signer.as_signer(), count)?;
     inbox::publish_prekeys(endpoint.as_ref(), &inbox_addr, &bundle).await?;
 
     // Write the signed recipient bundle senders will consume.
-    let signed = RecipientBundle::build_signed(&dsa_priv, &static_pk, node_id, inbox_url)?;
+    let signed = match &signer {
+        PrekeySignerOwned::MlDsa(sk) => RecipientBundle::build_signed(sk, &static_pk, node_id, inbox_url)?,
+        PrekeySignerOwned::Composite(sk) => {
+            RecipientBundle::build_signed_tri(sk, &static_pk, node_id, inbox_url)?
+        }
+    };
     std::fs::write(output, &signed)
         .map_err(|e| anyhow::anyhow!("write recipient bundle {output}: {e}"))?;
 
@@ -3448,20 +3497,16 @@ async fn run_prekey_publish(
     if store.load_identity()?.is_none() {
         anyhow::bail!("no identity in this store; run `--prekey-cmd init-identity` first");
     }
-    let signing_path = args
-        .signing_privkey
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("--signing-privkey is required for publish"))?;
     let count = args.prekey_count;
     const MAX_PREKEY_BATCH: u32 = 100_000;
     if count == 0 || count > MAX_PREKEY_BATCH {
         anyhow::bail!("--prekey-count must be between 1 and {MAX_PREKEY_BATCH}");
     }
-    let dsa_priv = load_raw_dsa_priv(signing_path, passphrase)?;
+    let signer = load_prekey_signer(args, passphrase, "this prekey command")?;
 
     let endpoint = build_prekey_endpoint(args, node_key_path).await?;
     let inbox_addr = require_inbox_addr(args)?;
-    let bundle = generate_and_store(store, &dsa_priv, count)?;
+    let bundle = generate_and_store(store, &signer.as_signer(), count)?;
     inbox::publish_prekeys(endpoint.as_ref(), &inbox_addr, &bundle).await?;
     println!(
         "Published {count} prekey(s); pool now holds {} unused.",
@@ -3487,22 +3532,18 @@ async fn run_prekey_maintain(
     if store.load_identity()?.is_none() {
         anyhow::bail!("no identity in this store; run `--prekey-cmd init-identity` first");
     }
-    let signing_path = args
-        .signing_privkey
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("--signing-privkey is required for maintain"))?;
     let target = args.prekey_count;
     if target == 0 || target as u64 > MAX_PREKEYS_STORED {
         anyhow::bail!(
             "--prekey-count (the maintain target) must be between 1 and {MAX_PREKEYS_STORED}"
         );
     }
-    let dsa_priv = load_raw_dsa_priv(signing_path, passphrase)?;
+    let signer = load_prekey_signer(args, passphrase, "this prekey command")?;
 
     let endpoint = build_prekey_endpoint(args, node_key_path).await?;
     let inbox_addr = require_inbox_addr(args)?;
     let report =
-        replenish_to_target(endpoint.as_ref(), &inbox_addr, store, &dsa_priv, target).await?;
+        replenish_to_target(endpoint.as_ref(), &inbox_addr, store, &signer.as_signer(), target).await?;
     if report.published == 0 {
         println!(
             "Pool already at target: server holds {} prekey(s) (target {}); nothing to do.",

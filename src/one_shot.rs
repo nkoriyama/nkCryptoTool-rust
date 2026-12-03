@@ -69,7 +69,7 @@
 use crate::network::inbox::{self, FetchOutcome};
 use crate::p2p::{P2pEndpoint, PeerAddr, PeerId};
 use crate::prekey::{
-    self, peer_id_from_dsa_pub, recipient_key_schedule, sender_key_schedule, PrekeyError,
+    self, recipient_key_schedule, sender_key_schedule, PrekeyError,
     PrekeyStore, SignedPrekey, MODE_FULL, MODE_STATIC_ONLY, XWING_PK_LEN,
 };
 use crate::strategy::streaming_aead::{aead_decrypt_chunk, aead_encrypt_chunk, V3_NONCE_LEN};
@@ -222,7 +222,7 @@ pub async fn seal_via_inbox(
     endpoint: &dyn P2pEndpoint,
     server: &PeerAddr,
     recipient: PeerId,
-    identity_dsa_pub: &[u8],
+    identity: &prekey::IdentityPub,
     static_pk: &HpkePublicKey,
     payload: &[u8],
     profile: FsProfile,
@@ -231,7 +231,7 @@ pub async fn seal_via_inbox(
         FetchOutcome::Prekey(blob) => {
             let (sp, _) = SignedPrekey::from_bytes(&blob)?;
             // Keep the untrusted DS honest: a substituted prekey fails here.
-            if !sp.verify(identity_dsa_pub)? {
+            if !sp.verify_for(identity)? {
                 return Err(OneShotError::PrekeyUntrusted);
             }
             let pk = HpkePublicKey::from(sp.xwing_pub);
@@ -443,11 +443,12 @@ thread_local! {
 /// calls this to (re)stock its pool.
 pub fn generate_and_store(
     store: &PrekeyStore,
-    dsa_priv: &[u8],
+    signer: &prekey::PrekeySigner,
     count: u32,
 ) -> Result<Vec<Vec<u8>>> {
+    store.check_signer_kind(signer.kind())?;
     let start = store.reserve_ids(count)?;
-    let batch = prekey::generate(count, start, dsa_priv)?;
+    let batch = prekey::generate_with(count, start, signer)?;
     let mut bundle = Vec::with_capacity(batch.len());
     for g in &batch {
         store.insert(g.signed.prekey_id, g.xwing_priv.as_ref())?;
@@ -486,7 +487,7 @@ pub async fn replenish_to_target(
     endpoint: &dyn P2pEndpoint,
     inbox_server: &PeerAddr,
     store: &PrekeyStore,
-    dsa_priv: &[u8],
+    signer: &prekey::PrekeySigner<'_>,
     target: u32,
 ) -> Result<ReplenishReport> {
     let target = target.min(inbox::MAX_PREKEYS_STORED as u32);
@@ -499,7 +500,7 @@ pub async fn replenish_to_target(
     // the server will accept. If a later chunk's publish fails, the earlier
     // chunks are already up and the unsent privates are simply stored locally
     // (orphaned, harmless) — never a half-built prekey.
-    let bundle = generate_and_store(store, dsa_priv, deficit)?;
+    let bundle = generate_and_store(store, signer, deficit)?;
     for chunk in bundle.chunks(inbox::MAX_PUBLISH_BATCH as usize) {
         inbox::publish_prekeys(endpoint, inbox_server, chunk).await?;
     }
@@ -525,6 +526,15 @@ const MAX_DSA_PUB_LEN: usize = 4 * 1024;
 const MAX_TICKET_LEN: usize = 4 * 1024;
 /// ML-DSA-65 signatures are 3309 B.
 const MAX_BUNDLE_SIG_LEN: usize = 8 * 1024;
+/// Version 2: owned by the composite identity, self-signed with all three
+/// components (Offline profile). The magic stays `NKB1`; the version byte
+/// tells them apart, and v1-only parsers reject v2 as unsupported.
+const BUNDLE_VERSION_TRI: u8 = 2;
+/// Composite identity suite: Ed25519 + ML-DSA-87 + SLH-DSA-SHA2-128s.
+const BUNDLE_SUITE_TRI_V1: u8 = 0x01;
+/// Usage label of the v2 self-signature (distinct from every other
+/// composite usage).
+const BUNDLE_USAGE_V2: &[u8] = b"nkct-recipient-bundle-v2";
 
 /// Everything a sender needs to address and encrypt to a recipient, bound
 /// together and self-signed under the recipient's ML-DSA-65 identity:
@@ -544,7 +554,10 @@ const MAX_BUNDLE_SIG_LEN: usize = 8 * 1024;
 /// trusted value (see `seal` in the CLI).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipientBundle {
-    pub dsa_pub: Vec<u8>,
+    /// The recipient identity: an ML-DSA-65 key (v1) or the composite
+    /// identity (v2). It verifies fetched prekeys and its
+    /// [`fingerprint`](Self::fingerprint) is what senders pin.
+    pub identity: prekey::IdentityPub,
     pub static_xwing_pub: Vec<u8>,
     pub node_id: [u8; 32],
     pub inbox_ticket: String,
@@ -595,6 +608,48 @@ impl RecipientBundle {
         Ok(out)
     }
 
+    /// Build a version-2 bundle owned by the composite identity `owner`,
+    /// self-signed with all three components (Offline profile):
+    /// `"NKB1" ‖ 2 ‖ suite ‖ LP32(composite pub) ‖ static_xwing_pub ‖ node_id
+    /// ‖ LP16(ticket) ‖ LP32(sig)`.
+    pub fn build_signed_tri(
+        owner: &crate::composite_sig::TriSecretKey,
+        static_xwing_pub: &HpkePublicKey,
+        node_id: [u8; 32],
+        inbox_ticket: &str,
+    ) -> Result<Vec<u8>> {
+        let static_pk = static_xwing_pub.as_ref();
+        if static_pk.len() != XWING_PK_LEN {
+            return Err(OneShotError::Bundle(format!(
+                "static X-Wing pub is {} B, expected {XWING_PK_LEN}",
+                static_pk.len()
+            )));
+        }
+        if inbox_ticket.is_empty() || inbox_ticket.len() > MAX_TICKET_LEN {
+            return Err(OneShotError::Bundle(format!(
+                "inbox ticket is {} B, out of range 1..={MAX_TICKET_LEN}",
+                inbox_ticket.len()
+            )));
+        }
+        let pk = owner.public().encode();
+        let mut p = Vec::with_capacity(4 + 1 + 1 + 4 + pk.len() + XWING_PK_LEN + 32 + 2 + inbox_ticket.len());
+        p.extend_from_slice(BUNDLE_MAGIC);
+        p.push(BUNDLE_VERSION_TRI);
+        p.push(BUNDLE_SUITE_TRI_V1);
+        p.extend_from_slice(&(pk.len() as u32).to_le_bytes());
+        p.extend_from_slice(&pk);
+        p.extend_from_slice(static_pk);
+        p.extend_from_slice(&node_id);
+        p.extend_from_slice(&(inbox_ticket.len() as u16).to_le_bytes());
+        p.extend_from_slice(inbox_ticket.as_bytes());
+        let sig = owner
+            .sign(crate::composite_sig::Profile::Offline, BUNDLE_USAGE_V2, &p)
+            .map_err(OneShotError::Crypto)?;
+        p.extend_from_slice(&(sig.len() as u32).to_le_bytes());
+        p.extend_from_slice(&sig);
+        Ok(p)
+    }
+
     /// Parse a bundle and verify its self-signature. A bad signature yields
     /// [`OneShotError::BundleUntrusted`]. The caller should additionally pin
     /// [`fingerprint`](Self::fingerprint) against a trusted value.
@@ -615,14 +670,29 @@ impl RecipientBundle {
             return Err(OneShotError::Bundle("bad magic".into()));
         }
         let version = take(&mut o, 1)?[0];
-        if version != BUNDLE_VERSION {
-            return Err(OneShotError::Bundle(format!("unsupported version {version}")));
-        }
-        let dsa_len = u16::from_le_bytes(take(&mut o, 2)?.try_into().unwrap()) as usize;
-        if dsa_len == 0 || dsa_len > MAX_DSA_PUB_LEN {
-            return Err(OneShotError::Bundle(format!("dsa pub len {dsa_len} out of range")));
-        }
-        let dsa_pub = take(&mut o, dsa_len)?.to_vec();
+        let identity = match version {
+            BUNDLE_VERSION => {
+                let dsa_len = u16::from_le_bytes(take(&mut o, 2)?.try_into().unwrap()) as usize;
+                if dsa_len == 0 || dsa_len > MAX_DSA_PUB_LEN {
+                    return Err(OneShotError::Bundle(format!("dsa pub len {dsa_len} out of range")));
+                }
+                prekey::IdentityPub::MlDsa(take(&mut o, dsa_len)?.to_vec())
+            }
+            BUNDLE_VERSION_TRI => {
+                let suite = take(&mut o, 1)?[0];
+                if suite != BUNDLE_SUITE_TRI_V1 {
+                    return Err(OneShotError::Bundle(format!("unknown identity suite {suite:#04x}")));
+                }
+                let len = u32::from_le_bytes(take(&mut o, 4)?.try_into().unwrap()) as usize;
+                if len > MAX_DSA_PUB_LEN {
+                    return Err(OneShotError::Bundle(format!("identity len {len} out of range")));
+                }
+                let pk = crate::composite_sig::TriPublicKey::decode(take(&mut o, len)?)
+                    .map_err(OneShotError::Crypto)?;
+                prekey::IdentityPub::Composite(pk)
+            }
+            other => return Err(OneShotError::Bundle(format!("unsupported version {other}"))),
+        };
         let static_xwing_pub = take(&mut o, XWING_PK_LEN)?.to_vec();
         let mut node_id = [0u8; 32];
         node_id.copy_from_slice(take(&mut o, 32)?);
@@ -638,7 +708,13 @@ impl RecipientBundle {
         // before sig_len), prefixed by the domain separator.
         let payload = &buf[..o];
         let sig_len = u32::from_le_bytes(take(&mut o, 4)?.try_into().unwrap()) as usize;
-        if sig_len == 0 || sig_len > MAX_BUNDLE_SIG_LEN {
+        let sig_ok = match &identity {
+            prekey::IdentityPub::MlDsa(_) => sig_len != 0 && sig_len <= MAX_BUNDLE_SIG_LEN,
+            prekey::IdentityPub::Composite(_) => {
+                sig_len == crate::composite_sig::Profile::Offline.signature_len()
+            }
+        };
+        if !sig_ok {
             return Err(OneShotError::Bundle(format!("sig len {sig_len} out of range")));
         }
         let sig = take(&mut o, sig_len)?;
@@ -651,13 +727,21 @@ impl RecipientBundle {
                 buf.len() - o
             )));
         }
-        // Domain separation is the native BUNDLE_CTX; the payload is verified directly.
-        let ok = crate::backend::pqc_verify(prekey::PREKEY_SIGN_ALGO, &dsa_pub, payload, sig, BUNDLE_CTX)
-            .map_err(OneShotError::Crypto)?;
+        // v1: domain separation is the native BUNDLE_CTX; the payload is
+        // verified directly. v2: all three components must verify (Offline).
+        let ok = match &identity {
+            prekey::IdentityPub::MlDsa(dsa_pub) => {
+                crate::backend::pqc_verify(prekey::PREKEY_SIGN_ALGO, dsa_pub, payload, sig, BUNDLE_CTX)
+                    .map_err(OneShotError::Crypto)?
+            }
+            prekey::IdentityPub::Composite(pk) => pk
+                .verify(crate::composite_sig::Profile::Offline, BUNDLE_USAGE_V2, payload, sig)
+                .is_ok(),
+        };
         if !ok {
             return Err(OneShotError::BundleUntrusted);
         }
-        Ok(Self { dsa_pub, static_xwing_pub, node_id, inbox_ticket })
+        Ok(Self { identity, static_xwing_pub, node_id, inbox_ticket })
     }
 
     fn payload_bytes(
@@ -683,8 +767,10 @@ impl RecipientBundle {
     /// The recipient identity fingerprint, `SHA3-256(dsa_pub)` as lowercase
     /// hex — the value a sender pins out-of-band (matches the P2P PeerId and
     /// `--fingerprint`).
+    /// For a v2 bundle it is the composite fingerprint instead (a different
+    /// value: pins made for a v1 bundle do not carry over).
     pub fn fingerprint(&self) -> String {
-        HEXLOWER.encode(&peer_id_from_dsa_pub(&self.dsa_pub))
+        HEXLOWER.encode(&self.identity.peer_id())
     }
 
     /// The recipient's inbox slot address (its stable iroh NodeId).
@@ -728,7 +814,7 @@ pub async fn seal_and_deposit(
         endpoint,
         &inbox_server,
         recipient,
-        &bundle.dsa_pub,
+        &bundle.identity,
         &static_pk,
         payload,
         profile,
@@ -921,7 +1007,7 @@ mod tests {
         // slot by the handshake NodeId — that is the slot a FETCH addresses.
         let recipient_ep =
             Arc::new(net.register(r.peer_id, vec![P2pProtocol(ALPN_INBOX)])) as Arc<dyn P2pEndpoint>;
-        let bundle = generate_and_store(&r.store, &r.dsa_priv, 5).unwrap();
+        let bundle = generate_and_store(&r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 5).unwrap();
         assert_eq!(r.store.count().unwrap(), 5);
         inbox::publish_prekeys(recipient_ep.as_ref(), &srv, &bundle).await.unwrap();
 
@@ -930,7 +1016,7 @@ mod tests {
             sender.as_ref(),
             &srv,
             r.peer_id,
-            &r.dsa_pub,
+            &prekey::IdentityPub::MlDsa(r.dsa_pub.clone()),
             &r.static_pk,
             msg,
             FsProfile::StrictPqFs,
@@ -953,6 +1039,113 @@ mod tests {
         task.abort();
     }
 
+    fn composite() -> &'static crate::composite_sig::TriSecretKey {
+        static T: std::sync::OnceLock<crate::composite_sig::TriSecretKey> = std::sync::OnceLock::new();
+        T.get_or_init(|| crate::composite_sig::TriSecretKey::generate().unwrap())
+    }
+
+    /// The composite identity end to end: a v2 recipient bundle, prekeys
+    /// with Online composite signatures that fit the relay's per-prekey
+    /// limit, a sender that verifies them against the bundle's identity,
+    /// and a recipient that opens the envelope.
+    #[tokio::test]
+    async fn composite_identity_pqfs_roundtrip_via_inbox() {
+        let net = MockNetwork::new();
+        let dir = tempdir().unwrap();
+        let r = make_recipient(dir.path());
+        let (task, srv) = spawn_inbox(&net, dir.path()).await;
+        let tri = composite();
+        let signer = prekey::PrekeySigner::Composite(tri);
+
+        let node_id = r.peer_id.to_bytes();
+        let ticket = "nkct1EXAMPLEINBOXTICKET";
+        let wire = RecipientBundle::build_signed_tri(tri, &r.static_pk, node_id, ticket).unwrap();
+        let bundle = RecipientBundle::parse_and_verify(&wire).unwrap();
+        assert_eq!(bundle.identity, prekey::IdentityPub::Composite(tri.public().clone()));
+        assert_eq!(bundle.fingerprint(), HEXLOWER.encode(&tri.public().fingerprint()));
+
+        let recipient_ep =
+            Arc::new(net.register(r.peer_id, vec![P2pProtocol(ALPN_INBOX)])) as Arc<dyn P2pEndpoint>;
+        let prekeys = generate_and_store(&r.store, &signer, 3).unwrap();
+        for p in &prekeys {
+            assert!(p.len() <= inbox::MAX_PREKEY_BLOB, "{} B over the relay limit", p.len());
+        }
+        inbox::publish_prekeys(recipient_ep.as_ref(), &srv, &prekeys).await.unwrap();
+
+        let sender =
+            Arc::new(net.register(PeerId::new([1u8; 32]), vec![P2pProtocol(ALPN_INBOX)]))
+                as Arc<dyn P2pEndpoint>;
+        let msg = b"composite-identity one-shot";
+        let sealed = seal_via_inbox(
+            sender.as_ref(),
+            &srv,
+            r.peer_id,
+            &bundle.identity,
+            &bundle.static_pk(),
+            msg,
+            FsProfile::StrictPqFs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sealed.mode, MODE_FULL);
+        let opened =
+            open(&r.static_sk, &r.static_pk, &r.store, &sealed.envelope, FsProfile::StrictPqFs)
+                .unwrap();
+        assert_eq!(opened.as_slice(), msg);
+        task.abort();
+    }
+
+    /// A sender holding a composite bundle refuses prekeys signed by the
+    /// recipient's ML-DSA key, and the reverse: the bundle decides the check.
+    #[tokio::test]
+    async fn prekeys_of_the_other_identity_kind_are_refused() {
+        let net = MockNetwork::new();
+        let dir = tempdir().unwrap();
+        let r = make_recipient(dir.path());
+        let (task, srv) = spawn_inbox(&net, dir.path()).await;
+        let recipient_ep =
+            Arc::new(net.register(r.peer_id, vec![P2pProtocol(ALPN_INBOX)])) as Arc<dyn P2pEndpoint>;
+        let mldsa_prekeys = generate_and_store(&r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 1).unwrap();
+        inbox::publish_prekeys(recipient_ep.as_ref(), &srv, &mldsa_prekeys).await.unwrap();
+        let sender =
+            Arc::new(net.register(PeerId::new([1u8; 32]), vec![P2pProtocol(ALPN_INBOX)]))
+                as Arc<dyn P2pEndpoint>;
+        let as_composite = prekey::IdentityPub::Composite(composite().public().clone());
+        match seal_via_inbox(sender.as_ref(), &srv, r.peer_id, &as_composite, &r.static_pk, b"x", FsProfile::StrictPqFs).await {
+            Err(OneShotError::PrekeyUntrusted) => {}
+            other => panic!("expected PrekeyUntrusted, got {other:?}"),
+        }
+        task.abort();
+
+        // And the store refuses to mix kinds once it has signed with one.
+        assert!(generate_and_store(&r.store, &prekey::PrekeySigner::Composite(composite()), 1).is_err());
+    }
+
+    /// Every byte of a v2 bundle is covered by its signature (sampled through
+    /// the SLH-DSA part), truncations are refused, and the signature length
+    /// must be exactly the Offline length.
+    #[test]
+    fn v2_bundle_detects_tamper_and_truncation() {
+        let dir = tempdir().unwrap();
+        let r = make_recipient(dir.path());
+        let tri = composite();
+        let wire = RecipientBundle::build_signed_tri(tri, &r.static_pk, [5u8; 32], "nkct1T").unwrap();
+        let sig_start = wire.len() - crate::composite_sig::Profile::Offline.signature_len();
+        let mut offsets: Vec<usize> = (0..sig_start).step_by(7).collect();
+        offsets.extend((sig_start..wire.len()).step_by(211));
+        for i in offsets {
+            let mut bad = wire.clone();
+            bad[i] ^= 0x01;
+            assert!(RecipientBundle::parse_and_verify(&bad).is_err(), "byte {i} not covered");
+        }
+        for cut in (0..wire.len()).step_by(331) {
+            assert!(RecipientBundle::parse_and_verify(&wire[..cut]).is_err());
+        }
+        let mut extra = wire.clone();
+        extra.push(0);
+        assert!(RecipientBundle::parse_and_verify(&extra).is_err());
+    }
+
     /// Auto-replenish tops the server pool up to the target, is idempotent
     /// once full, and after consumption refills exactly the deficit.
     #[tokio::test]
@@ -968,14 +1161,14 @@ mod tests {
                 as Arc<dyn P2pEndpoint>;
 
         // Empty pool → publishes the full target.
-        let rep = replenish_to_target(recipient_ep.as_ref(), &srv, &r.store, &r.dsa_priv, 5)
+        let rep = replenish_to_target(recipient_ep.as_ref(), &srv, &r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 5)
             .await
             .unwrap();
         assert_eq!((rep.server_before, rep.published, rep.target), (0, 5, 5));
         assert_eq!(inbox::count_prekeys(recipient_ep.as_ref(), &srv).await.unwrap(), 5);
 
         // Already at target → idempotent, nothing generated or published.
-        let rep = replenish_to_target(recipient_ep.as_ref(), &srv, &r.store, &r.dsa_priv, 5)
+        let rep = replenish_to_target(recipient_ep.as_ref(), &srv, &r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 5)
             .await
             .unwrap();
         assert_eq!((rep.server_before, rep.published), (5, 0));
@@ -987,7 +1180,7 @@ mod tests {
                 FetchOutcome::Prekey(_)
             ));
         }
-        let rep = replenish_to_target(recipient_ep.as_ref(), &srv, &r.store, &r.dsa_priv, 5)
+        let rep = replenish_to_target(recipient_ep.as_ref(), &srv, &r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 5)
             .await
             .unwrap();
         assert_eq!((rep.server_before, rep.published), (3, 2));
@@ -1014,7 +1207,7 @@ mod tests {
             sender.as_ref(),
             &srv,
             r.peer_id,
-            &r.dsa_pub,
+            &prekey::IdentityPub::MlDsa(r.dsa_pub.clone()),
             &r.static_pk,
             msg,
             FsProfile::DefaultFallback,
@@ -1038,7 +1231,7 @@ mod tests {
             sender.as_ref(),
             &srv,
             r.peer_id,
-            &r.dsa_pub,
+            &prekey::IdentityPub::MlDsa(r.dsa_pub.clone()),
             &r.static_pk,
             msg,
             FsProfile::StrictPqFs,
@@ -1118,7 +1311,7 @@ mod tests {
             sender.as_ref(),
             &srv,
             r.peer_id,
-            &r.dsa_pub,
+            &prekey::IdentityPub::MlDsa(r.dsa_pub.clone()),
             &r.static_pk,
             msg,
             FsProfile::DefaultFallback,
@@ -1158,7 +1351,7 @@ mod tests {
         let healthy = make_recipient(healthy_dir.path());
         let healthy_ep = Arc::new(net.register(healthy.peer_id, vec![P2pProtocol(ALPN_INBOX)]))
             as Arc<dyn P2pEndpoint>;
-        replenish_to_target(healthy_ep.as_ref(), &srv, &healthy.store, &healthy.dsa_priv, 5)
+        replenish_to_target(healthy_ep.as_ref(), &srv, &healthy.store, &prekey::PrekeySigner::MlDsa(&healthy.dsa_priv), 5)
             .await
             .unwrap();
 
@@ -1169,7 +1362,7 @@ mod tests {
                 sender.as_ref(),
                 &srv,
                 victim.peer_id,
-                &victim.dsa_pub,
+                &prekey::IdentityPub::MlDsa(victim.dsa_pub.clone()),
                 &victim.static_pk,
                 b"to the throttled recipient",
                 FsProfile::DefaultFallback,
@@ -1183,7 +1376,7 @@ mod tests {
             sender.as_ref(),
             &srv,
             healthy.peer_id,
-            &healthy.dsa_pub,
+            &prekey::IdentityPub::MlDsa(healthy.dsa_pub.clone()),
             &healthy.static_pk,
             b"to an unrelated healthy recipient",
             FsProfile::DefaultFallback,
@@ -1218,7 +1411,7 @@ mod tests {
             sender.as_ref(),
             &srv,
             r.peer_id,
-            &r.dsa_pub,
+            &prekey::IdentityPub::MlDsa(r.dsa_pub.clone()),
             &r.static_pk,
             b"strict payload under a throttle",
             FsProfile::StrictPqFs,
@@ -1363,7 +1556,7 @@ mod tests {
         assert_eq!(warn_count(), base, "a genuinely depleted pool must not warn");
 
         // Direction 2 — the lie: same envelope shape, but our pool is stocked.
-        generate_and_store(&r.store, &r.dsa_priv, 3).unwrap();
+        generate_and_store(&r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 3).unwrap();
         assert_eq!(r.store.count().unwrap(), 3);
         let lied = seal(&r.static_pk, None, b"downgrade forced by a lying DS").unwrap();
         assert_eq!(lied.mode, MODE_STATIC_ONLY);
@@ -1422,7 +1615,7 @@ mod tests {
 
         let recipient_ep =
             Arc::new(net.register(r.peer_id, vec![P2pProtocol(ALPN_INBOX)])) as Arc<dyn P2pEndpoint>;
-        let bundle = generate_and_store(&r.store, &r.dsa_priv, 1).unwrap();
+        let bundle = generate_and_store(&r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 1).unwrap();
         inbox::publish_prekeys(recipient_ep.as_ref(), &srv, &bundle).await.unwrap();
 
         // Verify against a *wrong* identity public key → PrekeyUntrusted.
@@ -1431,7 +1624,7 @@ mod tests {
             sender.as_ref(),
             &srv,
             r.peer_id,
-            &other_pub,
+            &prekey::IdentityPub::MlDsa(other_pub.clone()),
             &r.static_pk,
             b"x",
             FsProfile::DefaultFallback,
@@ -1451,7 +1644,7 @@ mod tests {
     fn tampered_mode_byte_fails_open() {
         let dir = tempdir().unwrap();
         let r = make_recipient(dir.path());
-        let bundle = generate_and_store(&r.store, &r.dsa_priv, 1).unwrap();
+        let bundle = generate_and_store(&r.store, &prekey::PrekeySigner::MlDsa(&r.dsa_priv), 1).unwrap();
         let (sp, _) = SignedPrekey::from_bytes(&bundle[0]).unwrap();
         let pk = HpkePublicKey::from(sp.xwing_pub);
         let sealed = seal(&r.static_pk, Some((sp.prekey_id, &pk)), b"secret").unwrap();
@@ -1512,7 +1705,7 @@ mod tests {
         let bytes =
             RecipientBundle::build_signed(&r.dsa_priv, &r.static_pk, node_id, &ticket).unwrap();
         let parsed = RecipientBundle::parse_and_verify(&bytes).unwrap();
-        assert_eq!(parsed.dsa_pub, r.dsa_pub);
+        assert_eq!(parsed.identity, prekey::IdentityPub::MlDsa(r.dsa_pub.clone()));
         assert_eq!(parsed.static_xwing_pub, r.static_pk.as_ref());
         assert_eq!(parsed.node_id, node_id);
         assert_eq!(parsed.inbox_ticket, ticket);
@@ -1557,7 +1750,7 @@ mod tests {
         let static_pk = store.generate_identity().unwrap();
         let recipient_ep =
             Arc::new(net.register(peer_id, vec![P2pProtocol(ALPN_INBOX)])) as Arc<dyn P2pEndpoint>;
-        let prekey_bundle = generate_and_store(&store, &dsa_priv, 3).unwrap();
+        let prekey_bundle = generate_and_store(&store, &prekey::PrekeySigner::MlDsa(&dsa_priv), 3).unwrap();
         inbox::publish_prekeys(recipient_ep.as_ref(), &srv, &prekey_bundle).await.unwrap();
 
         // Recipient hands out a signed discovery bundle.
