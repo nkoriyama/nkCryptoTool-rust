@@ -58,6 +58,14 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **新しく作る ML-KEM の暗号化鍵の既定を ML-KEM-768 から ML-KEM-1024 にした**（CNSA 2.0 の水準。[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) §8-7）。
+  `--gen-enc-key`（pqc / hybrid / multi）は `--kem-algo` を省くと 1024 で作る。既存の 768 の鍵はそのまま使える:
+  暗号化は受信者の鍵の長さから、復号はファイルのヘッダから方式を決め、鍵ファイルから KeyBundle を作るときも
+  鍵の OID から方式を読む（これまでは `--kem-algo` の既定 768 と一致しない鍵を拒否していた）。keyring から作るときは、
+  その ID の最も強い ML-KEM 鍵を束ねる。`--kem-algo` を明示したときは、鍵がその方式でなければ拒否する。
+  P2P のハンドシェイクは交渉がないため、既存のピアとつながるよう ML-KEM-768 のまま（新 ALPN で 1024 にする）。
+  P2P サーバに `--user-privkey` で静的な ML-KEM 鍵を渡す使い方は、`--kem-algo` がハンドシェイク全体の方式も決めるため、
+  当面は `--kem-algo ML-KEM-768` で作った鍵を使うこと（1024 の鍵を渡すと、接続のたびに OID の不一致で失敗する）。
 - **`--kem-algo` / `--dsa-algo` は、対応している値以外を起動時に拒否する**（ML-KEM-512/768/1024、
   ML-DSA-44/65/87）。これまでは任意の文字列を受け付け、長さ表にない名前ではハンドシェイクの長さ検査が
   素通りになっていた。ハンドシェイク側も、未知の方式は検査を飛ばさず拒否するようにした。
