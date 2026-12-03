@@ -331,6 +331,32 @@ nkct --verify --signature doc.sig --signer alice doc.txt     # keyring の連絡
 > 弱まったとする見方（2026-12）を踏まえると、能動的な攻撃者が v3 へ戻させる余地は残る（v3 も ML-KEM-768 と
 > ML-DSA で守られる）。両側を更新したら `--no-legacy-handshake` を付けることを勧める。
 
+### 5.0 3 鍵の複合 ID で接続を認証する（`--tri-id`）
+
+`--tri-id` を付けると、P2P の認証に keyring の複合 ID（§1.1 の `gen-my-key --key-algo tri-id`）を使う。
+署名は Ed25519 と ML-DSA-87 の 2 つで、**両方が通らないと受け付けない**（SLH-DSA は接続ごとには重いので使わない）。
+複合 ID を運べるのは v4 ハンドシェイクだけ。
+
+```bash
+# サーバ: 複合 ID で認証し、接続を許す相手は複合 ID の指紋で登録する
+nkct --keyring-cmd authorize --recipient-fingerprint <相手の複合 ID の指紋> --pairing-grant all
+nkct --mode pqc --serve-shell --tri-id
+#   → 表示される ticket は version 2（複合 ID の指紋を pin する）
+
+# クライアント
+nkct --mode pqc --connect <ticket> --tri-id
+#   → "[nkct] handshake v4" / "authenticated successfully (auth: composite Ed25519+ML-DSA-87)"
+```
+
+- **ticket v2**: 複合 ID を持つサーバ（`--tri-id`）は、複合 ID の指紋を pin する version 2 の ticket を出す。
+  このリリースより前のクライアントは「Unsupported ticket version: 2」で止まる（pin なしで接続することはない）。
+  v2 の ticket を使うクライアントは、サーバが v3 しか話さないとき・ML-DSA の ID を出してきたときに接続を拒否する。
+- **ML-DSA の ID と併用できる**: サーバが ML-DSA の ID と複合 ID の両方を持つ場合、相手が pin した方で応答する
+  （旧い v1 の ticket の相手には ML-DSA の ID、v2 の ticket の相手には複合 ID）。
+- **権限**: keyring の `authorize` / `revoke` は、v2 の束で登録した相手なら `--keybundle-handle` で指定できる
+  （複合 ID の指紋が対象になる）。同じ相手が ML-DSA の ID でも接続するなら、その指紋への権限は別に与える。
+- ペアリング（`--serve-pairing` / `--copy-bundle`）は、まだ ML-DSA の ID を使う。
+
 ### サーバ（シェルを提供する側）
 ```bash
 nkct --serve-shell --mode pqc \

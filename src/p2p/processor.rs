@@ -41,6 +41,101 @@ mod hs_flags {
     pub const INITIATOR_ALLOWED: u8 = INITIATOR_SELF_AUTH | EXPECTS_RESPONDER_AUTH;
     /// Responder-flags bits currently honoured; others → reject as reserved.
     pub const RESPONDER_ALLOWED: u8 = RESPONDER_SELF_AUTH;
+    /// `#5` bit2 (v4 only): the initiator's identity is composite — `#6` is
+    /// the encoded composite public key and sig_I an Online composite
+    /// signature (Ed25519 AND ML-DSA-87). Requires bit0.
+    pub const INITIATOR_COMPOSITE: u8 = 0x04;
+    /// `#10` bit1 (v4 only): the responder's identity is composite (`#11`,
+    /// sig_R as above). Requires bit0.
+    pub const RESPONDER_COMPOSITE: u8 = 0x02;
+    pub const INITIATOR_ALLOWED_V4: u8 = INITIATOR_ALLOWED | INITIATOR_COMPOSITE;
+    pub const RESPONDER_ALLOWED_V4: u8 = RESPONDER_ALLOWED | RESPONDER_COMPOSITE;
+}
+
+fn initiator_flags_allowed(config: &CryptoConfig) -> u8 {
+    if config.handshake_v4 { hs_flags::INITIATOR_ALLOWED_V4 } else { hs_flags::INITIATOR_ALLOWED }
+}
+
+fn responder_flags_allowed(config: &CryptoConfig) -> u8 {
+    if config.handshake_v4 { hs_flags::RESPONDER_ALLOWED_V4 } else { hs_flags::RESPONDER_ALLOWED }
+}
+
+/// A handshake identity as received on the wire (#6 / #11).
+enum WireIdentity {
+    MlDsa(Vec<u8>),
+    Composite(crate::composite_sig::TriPublicKey),
+}
+
+impl WireIdentity {
+    /// Read #6 / #11 of the kind the flags announce, length-checked.
+    async fn read<R: tokio::io::AsyncRead + Unpin>(
+        reader: &mut R,
+        composite: bool,
+        config: &CryptoConfig,
+        field: &str,
+    ) -> Result<(Self, Vec<u8>)> {
+        let raw = CommonProcessor::read_vec(reader).await?;
+        if composite {
+            ensure_field_len(field, raw.len(), Some(composite_pub_len()))?;
+            let pk = crate::composite_sig::TriPublicKey::decode(&raw)?;
+            Ok((Self::Composite(pk), raw))
+        } else {
+            ensure_field_len(field, raw.len(), backend::mldsa_pub_len(&config.pqc_dsa_algo))?;
+            Ok((Self::MlDsa(raw.clone()), raw))
+        }
+    }
+
+    /// The fingerprint pins and allowlists use: SHA3-256 of the ML-DSA key,
+    /// or the composite fingerprint (domain-separated, so the two never
+    /// collide).
+    fn fingerprint(&self) -> [u8; 32] {
+        match self {
+            Self::MlDsa(pk) => Sha3_256::digest(pk).into(),
+            Self::Composite(pk) => pk.fingerprint(),
+        }
+    }
+
+    fn signature_len(&self, config: &CryptoConfig) -> Option<usize> {
+        match self {
+            Self::MlDsa(_) => backend::mldsa_sig_len(&config.pqc_dsa_algo),
+            Self::Composite(_) => Some(crate::composite_sig::Profile::Online.signature_len()),
+        }
+    }
+
+    /// Verify `sig` over `transcript` under the handshake context.
+    fn verify(&self, config: &CryptoConfig, transcript: &[u8], sig: &[u8]) -> Result<()> {
+        let ok = match self {
+            Self::MlDsa(pk) => {
+                backend::pqc_verify(&config.pqc_dsa_algo, pk, transcript, sig, handshake_ctx(config))?
+            }
+            Self::Composite(pk) => pk
+                .verify(crate::composite_sig::Profile::Online, handshake_ctx(config), transcript, sig)
+                .is_ok(),
+        };
+        if ok { Ok(()) } else { Err(CryptoError::SignatureVerification) }
+    }
+
+    fn label(&self, config: &CryptoConfig) -> String {
+        match self {
+            Self::MlDsa(_) => config.pqc_dsa_algo.clone(),
+            Self::Composite(_) => "composite Ed25519+ML-DSA-87".to_string(),
+        }
+    }
+}
+
+fn composite_pub_len() -> usize {
+    use crate::composite_sig::{ED25519_PUB_LEN, MLDSA_PUB_LEN, SLHDSA_PUB_LEN};
+    12 + ED25519_PUB_LEN + MLDSA_PUB_LEN + SLHDSA_PUB_LEN
+}
+
+/// Whether this node presents its composite identity in this handshake:
+/// only under v4, only when it has one, and never for pairing (which still
+/// exchanges ML-DSA KeyBundles; Phase 1 step 6).
+fn uses_composite_identity(config: &CryptoConfig) -> bool {
+    config.handshake_v4
+        && config.tri_identity.is_some()
+        && !config.pairing_mode
+        && !config.copy_bundle
 }
 
 /// FIPS 204 signature context for the iroh handshake (KEY_EXCHANGE_DESIGN.md
@@ -553,6 +648,25 @@ impl NetworkProcessor {
     /// This node's handshake signing identity fingerprint, from whichever
     /// source holds the key: the keyring-injected encrypted PEM (auto-match)
     /// or the `--signing-privkey` file. `None` ⇒ the node runs anonymous.
+    /// The ticket this listener hands out. With a composite identity (and
+    /// not serving pairing, which still uses the ML-DSA identity) it is a
+    /// version-2 ticket pinning the composite fingerprint: only new clients
+    /// can read it, and they will insist on the v4 handshake. Otherwise the
+    /// version-1 ticket as before.
+    fn ticket_for(
+        &self,
+        addr: crate::p2p::PeerAddr,
+        sign_fp: Option<[u8; 32]>,
+        enc_fp: Option<[u8; 32]>,
+    ) -> Ticket {
+        match &self.config.tri_identity {
+            Some(tri) if !self.config.serve_pairing => {
+                Ticket::new_composite(addr, tri.0.public().fingerprint(), enc_fp)
+            }
+            _ => Ticket::new(addr, sign_fp, enc_fp),
+        }
+    }
+
     fn signing_identity_fp(&self) -> Result<Option<[u8; 32]>> {
         signing_pem_bytes(&self.config)?
             .map(|pem| {
@@ -589,7 +703,7 @@ impl NetworkProcessor {
             .map(|path| self.get_pqc_fingerprint(path, "detect", false))
             .transpose()?;
 
-        let ticket = Ticket::new(local_addr, sign_fp, enc_fp);
+        let ticket = self.ticket_for(local_addr, sign_fp, enc_fp);
         on_ticket(&ticket);
 
         let res = tokio::select! {
@@ -862,7 +976,7 @@ impl NetworkProcessor {
             .map(|path| self.get_pqc_fingerprint(path, "detect", false))
             .transpose()?;
 
-        let ticket = Ticket::new(local_addr, sign_fp, enc_fp);
+        let ticket = self.ticket_for(local_addr, sign_fp, enc_fp);
         on_ticket(&ticket);
 
         let res = tokio::select! {
@@ -1076,20 +1190,27 @@ impl NetworkProcessor {
             let mut client_auth_flag = [0u8; 1];
             reader.read_exact(&mut client_auth_flag).await.map_err(|e| CryptoError::FileRead(e.to_string()))?;
             tb.append_raw(&client_auth_flag); // #5 initiator flags
-            if client_auth_flag[0] & !hs_flags::INITIATOR_ALLOWED != 0 {
+            if client_auth_flag[0] & !initiator_flags_allowed(config) != 0 {
                 return Err(CryptoError::Parameter(
                     "Handshake failed: reserved bit set in initiator flags (#5)".to_string(),
                 ));
             }
+            let client_composite = client_auth_flag[0] & hs_flags::INITIATOR_COMPOSITE != 0;
+            if client_composite && client_auth_flag[0] & hs_flags::INITIATOR_SELF_AUTH == 0 {
+                return Err(CryptoError::Parameter(
+                    "Handshake failed: composite identity flag without self-authentication (#5)".to_string(),
+                ));
+            }
 
-            // #6 initiator ML-DSA pub (if self-auth) — read and append; defer sig_I
+            // #6 initiator identity (if self-auth): an ML-DSA key, or under v4
+            // the encoded composite key. Read and append; defer sig_I
             // verification until #7 is appended so it is checked over #1–#7.
-            let mut client_dsa_pub: Option<Vec<u8>> = None;
+            let mut client_identity: Option<WireIdentity> = None;
             if client_auth_flag[0] & hs_flags::INITIATOR_SELF_AUTH != 0 {
-                let pk = CommonProcessor::read_vec(&mut reader).await?;
-                ensure_field_len("#6 initiator ML-DSA pub", pk.len(), backend::mldsa_pub_len(&config.pqc_dsa_algo))?;
-                tb.append_lp(&pk); // #6
-                client_dsa_pub = Some(pk);
+                let (id, raw) =
+                    WireIdentity::read(&mut reader, client_composite, config, "#6 initiator identity").await?;
+                tb.append_lp(&raw); // #6
+                client_identity = Some(id);
             }
 
             // #7 expected-responder-fingerprint pre-commit (raw32, if bit1). Read and
@@ -1104,7 +1225,7 @@ impl NetworkProcessor {
             }
 
             // sig_I over the initiator transcript #1–#7 (if self-auth).
-            if let Some(ref pk) = client_dsa_pub {
+            if let Some(ref id) = client_identity {
                 // A-init (server side, §4.2 / §6.2): when a single client identity is
                 // pinned, bind the wire #6 to it BEFORE verifying sig_I, so the signature
                 // is checked against the pinned key — not a self-consistent wire key a
@@ -1116,20 +1237,21 @@ impl NetworkProcessor {
                     let pubkey_pem = std::str::from_utf8(&pubkey_bytes).map_err(|_| CryptoError::Parameter("Invalid UTF-8 in key".to_string()))?;
                     let pubkey_der = crate::utils::unwrap_from_pem(pubkey_pem, "PUBLIC KEY")?;
                     let pinned_raw_pub = crate::utils::unwrap_pqc_pub_from_spki(&pubkey_der, &config.pqc_dsa_algo)?;
-                    if pinned_raw_pub != *pk {
-                        return Err(CryptoError::Parameter("Client public key mismatch with pinned key".to_string()));
+                    // The pin is an ML-DSA key file: a composite client cannot
+                    // match it (authorize composite peers by fingerprint in the
+                    // keyring allowlist instead).
+                    match id {
+                        WireIdentity::MlDsa(pk) if pinned_raw_pub == *pk => {}
+                        _ => return Err(CryptoError::Parameter("Client public key mismatch with pinned key".to_string())),
                     }
                 }
 
                 let sig = CommonProcessor::read_vec(&mut reader).await?;
-                ensure_field_len("sig_I", sig.len(), backend::mldsa_sig_len(&config.pqc_dsa_algo))?;
-                if !backend::pqc_verify(&config.pqc_dsa_algo, pk, tb.snapshot(), &sig, handshake_ctx(config))? {
-                    return Err(CryptoError::SignatureVerification);
-                }
+                ensure_field_len("sig_I", sig.len(), id.signature_len(config))?;
+                id.verify(config, tb.snapshot(), &sig)?;
 
-                let hash: [u8; 32] = Sha3_256::digest(pk).into();
-                peer_id_opt = Some(PeerId::Pubkey(hash));
-                eprintln!("Client authenticated successfully (auth: {}).", config.pqc_dsa_algo);
+                peer_id_opt = Some(PeerId::Pubkey(id.fingerprint()));
+                eprintln!("Client authenticated successfully (auth: {}).", id.label(config));
             } else if !config.allow_unauth
                 || config.require_initiator_self_auth
                 || config.signing_pubkey.is_some()
@@ -1254,7 +1376,27 @@ impl NetworkProcessor {
             tb.append_lp(&server_ecc_pub); // #8
             tb.append_lp(&kem_ct); // #9
 
-            let server_auth_flag = if has_signing_identity(config) { [hs_flags::RESPONDER_SELF_AUTH] } else { [0u8] };
+            // Which identity to present. Under v4 a node may hold both its
+            // composite and its ML-DSA identity; the initiator's #7 says which
+            // one it pinned, so present that one (the A-resp check below then
+            // confirms it). Without a pin, prefer the composite identity.
+            let tri_for_handshake = if uses_composite_identity(config) {
+                let tri = config.tri_identity.as_ref().expect("checked above");
+                let pinned_other = expects_responder_auth
+                    && tri.0.public().fingerprint() != expected_responder_fp
+                    && has_signing_identity(config);
+                (!pinned_other).then(|| tri.clone())
+            } else {
+                None
+            };
+            let mut server_flags = 0u8;
+            if tri_for_handshake.is_some() || has_signing_identity(config) {
+                server_flags |= hs_flags::RESPONDER_SELF_AUTH;
+            }
+            if tri_for_handshake.is_some() {
+                server_flags |= hs_flags::RESPONDER_COMPOSITE;
+            }
+            let server_auth_flag = [server_flags];
             tb.append_raw(&server_auth_flag); // #10 responder flags
 
             // A-resp (§4.2): if the initiator required responder auth (#5.bit1), this
@@ -1272,13 +1414,19 @@ impl NetworkProcessor {
             let mut server_kem_pub = Vec::new();
             if server_auth_flag[0] & hs_flags::RESPONDER_SELF_AUTH != 0 {
                 let (raw_priv_dsa, raw_pub_kem) = {
-                    let dsa_bytes = signing_pem_bytes(&config)?
-                        .expect("RESPONDER_SELF_AUTH set ⇒ signing identity present");
-                    let dsa_pem = std::str::from_utf8(&dsa_bytes).map_err(|_| CryptoError::Parameter("Invalid UTF-8 in key".to_string()))?;
-                    let dsa_der = crate::utils::unwrap_from_pem(dsa_pem, "PRIVATE KEY")?;
-                    let dsa_decrypted = crate::utils::extract_raw_private_key(&dsa_der, config.passphrase.as_deref().map(|s| s.as_str()))?;
-                    let raw_dsa_priv = crate::utils::unwrap_pqc_priv_from_pkcs8(&dsa_decrypted, &config.pqc_dsa_algo)?;
-                    
+                    // The ML-DSA key is only needed when it is the identity
+                    // presented (no composite identity in this handshake).
+                    let raw_dsa_priv = if tri_for_handshake.is_none() {
+                        let dsa_bytes = signing_pem_bytes(&config)?
+                            .expect("RESPONDER_SELF_AUTH set ⇒ signing identity present");
+                        let dsa_pem = std::str::from_utf8(&dsa_bytes).map_err(|_| CryptoError::Parameter("Invalid UTF-8 in key".to_string()))?;
+                        let dsa_der = crate::utils::unwrap_from_pem(dsa_pem, "PRIVATE KEY")?;
+                        let dsa_decrypted = crate::utils::extract_raw_private_key(&dsa_der, config.passphrase.as_deref().map(|s| s.as_str()))?;
+                        Some(crate::utils::unwrap_pqc_priv_from_pkcs8(&dsa_decrypted, &config.pqc_dsa_algo)?)
+                    } else {
+                        None
+                    };
+
                     let mut raw_kem_pub = Vec::new();
                     if let Some(ref kem_priv_path) = config.user_privkey {
                         let kem_bytes = Zeroizing::new(std::fs::read(kem_priv_path).map_err(|e| CryptoError::FileRead(e.to_string()))?);
@@ -1292,7 +1440,11 @@ impl NetworkProcessor {
                     (raw_dsa_priv, raw_kem_pub)
                 };
                 
-                server_dsa_pub = backend::pqc_pub_from_priv_dsa(&config.pqc_dsa_algo, &raw_priv_dsa)?;
+                server_dsa_pub = match (&tri_for_handshake, &raw_priv_dsa) {
+                    (Some(tri), _) => tri.0.public().encode(),
+                    (None, Some(sk)) => backend::pqc_pub_from_priv_dsa(&config.pqc_dsa_algo, sk)?,
+                    (None, None) => unreachable!("an identity is present when SELF_AUTH is set"),
+                };
                 tb.append_lp(&server_dsa_pub); // #11
 
                 // A-resp (§4.2, invariant b): if the initiator pre-committed #7, it must
@@ -1311,7 +1463,10 @@ impl NetworkProcessor {
                 // issue (abort), never a misbinding. (Do NOT "optimise" this to only run
                 // when sig_I covered #7 — that would drop the anonymous-initiator guarantee.)
                 if expects_responder_auth {
-                    let own_fp: [u8; 32] = Sha3_256::digest(&server_dsa_pub).into();
+                    let own_fp: [u8; 32] = match &tri_for_handshake {
+                        Some(tri) => tri.0.public().fingerprint(),
+                        None => Sha3_256::digest(&server_dsa_pub).into(),
+                    };
                     if own_fp != expected_responder_fp {
                         return Err(CryptoError::Parameter(
                             "Handshake failed: initiator's expected-responder fingerprint (#7) does not match this node's identity".to_string(),
@@ -1323,7 +1478,15 @@ impl NetworkProcessor {
                 tb.append_lp(&server_kem_pub); // #12
 
                 // Sign the full transcript (#1–#12) — the same builder.
-                server_sig = backend::pqc_sign(&config.pqc_dsa_algo, &raw_priv_dsa, tb.snapshot(), handshake_ctx(config))?;
+                server_sig = match (&tri_for_handshake, &raw_priv_dsa) {
+                    (Some(tri), _) => tri.0.sign(
+                        crate::composite_sig::Profile::Online,
+                        handshake_ctx(config),
+                        tb.snapshot(),
+                    )?,
+                    (None, Some(sk)) => backend::pqc_sign(&config.pqc_dsa_algo, sk, tb.snapshot(), handshake_ctx(config))?,
+                    (None, None) => unreachable!("an identity is present when SELF_AUTH is set"),
+                };
             }
 
             // Salt = SHA3-256(full transcript) via the SAME builder — no separate
@@ -1342,7 +1505,7 @@ impl NetworkProcessor {
             CommonProcessor::write_vec(&mut writer, &server_ecc_pub).await?;
             CommonProcessor::write_vec(&mut writer, &kem_ct).await?;
             writer.write_all(&server_auth_flag).await.map_err(|e| CryptoError::FileRead(e.to_string()))?;
-            if server_auth_flag[0] == 1 {
+            if server_auth_flag[0] & hs_flags::RESPONDER_SELF_AUTH != 0 {
                 CommonProcessor::write_vec(&mut writer, &server_dsa_pub).await?;
                 CommonProcessor::write_vec(&mut writer, &server_sig).await?;
                 CommonProcessor::write_vec(&mut writer, &server_kem_pub).await?;
@@ -1548,8 +1711,9 @@ impl NetworkProcessor {
         let remote_peer_id = remote_peer_addr.peer_id;
 
         let mut config = self.config.clone();
-        if ticket.pqc_fp_algo & 1 != 0 {
-            config.target_sign_fp = Some(ticket.pqc_sign_fp);
+        if let Some((fp, composite)) = ticket.sign_pin() {
+            config.target_sign_fp = Some(fp);
+            config.target_sign_composite = composite;
         }
         if ticket.pqc_fp_algo & 2 != 0 {
             config.target_enc_fp = Some(ticket.pqc_enc_fp);
@@ -1673,6 +1837,15 @@ impl NetworkProcessor {
                 if config.handshake_v4 {
                     config.pqc_kem_algo = crate::network::HANDSHAKE_V4_KEM.to_string();
                 }
+                // A composite pin can only be satisfied by the v4 handshake;
+                // a server that picked v3 cannot present that identity.
+                if config.target_sign_composite && !config.handshake_v4 {
+                    return Err(CryptoError::Parameter(
+                        "the ticket pins a composite identity, which needs the v4 handshake, \
+                         but the server only speaks v3 (it is too old for this ticket)"
+                            .to_string(),
+                    ));
+                }
                 eprintln!(
                     "[nkct] handshake {} ({})",
                     if config.handshake_v4 { "v4" } else { "v3 (legacy peer)" },
@@ -1744,8 +1917,10 @@ impl NetworkProcessor {
                         None
                     };
 
+                    let present_composite = uses_composite_identity(&config);
                     let mut client_flags = 0u8;
-                    if has_signing_identity(&config) { client_flags |= hs_flags::INITIATOR_SELF_AUTH; }
+                    if present_composite || has_signing_identity(&config) { client_flags |= hs_flags::INITIATOR_SELF_AUTH; }
+                    if present_composite { client_flags |= hs_flags::INITIATOR_COMPOSITE; }
                     if expects_responder_auth { client_flags |= hs_flags::EXPECTS_RESPONDER_AUTH; }
                     let client_auth_flag = [client_flags];
                     writer.write_all(&client_auth_flag).await.map_err(|e| CryptoError::FileRead(e.to_string()))?;
@@ -1754,7 +1929,12 @@ impl NetworkProcessor {
                     // #6 initiator ML-DSA pub (if self-auth). Load the signing key but
                     // defer signing until after #7 is appended so sig_I covers #1–#7.
                     let mut sign_priv: Option<Zeroizing<Vec<u8>>> = None;
-                    if client_auth_flag[0] & hs_flags::INITIATOR_SELF_AUTH != 0 {
+                    if present_composite {
+                        let tri = config.tri_identity.as_ref().expect("present_composite ⇒ identity");
+                        let pk = tri.0.public().encode();
+                        CommonProcessor::write_vec(&mut writer, &pk).await?;
+                        tb.append_lp(&pk); // #6 (composite)
+                    } else if client_auth_flag[0] & hs_flags::INITIATOR_SELF_AUTH != 0 {
                         let raw_priv = {
                             let privkey_bytes = signing_pem_bytes(&config)?
                                 .expect("INITIATOR_SELF_AUTH set ⇒ signing identity present");
@@ -1777,7 +1957,15 @@ impl NetworkProcessor {
                     }
 
                     // sig_I over the initiator transcript #1–#7 (if self-auth).
-                    if let Some(raw_priv) = sign_priv {
+                    if present_composite {
+                        let tri = config.tri_identity.as_ref().expect("present_composite ⇒ identity");
+                        let sig = tri.0.sign(
+                            crate::composite_sig::Profile::Online,
+                            handshake_ctx(&config),
+                            tb.snapshot(),
+                        )?;
+                        CommonProcessor::write_vec(&mut writer, &sig).await?;
+                    } else if let Some(raw_priv) = sign_priv {
                         let sig = backend::pqc_sign(&config.pqc_dsa_algo, &raw_priv, tb.snapshot(), handshake_ctx(&config))?;
                         CommonProcessor::write_vec(&mut writer, &sig).await?;
                     }
@@ -1792,19 +1980,30 @@ impl NetworkProcessor {
                     tb.append_lp(&server_ecc_pub); // #8
                     tb.append_lp(&kem_ct); // #9
                     tb.append_raw(&server_auth_flag); // #10 responder flags
-                    if server_auth_flag[0] & !hs_flags::RESPONDER_ALLOWED != 0 {
+                    if server_auth_flag[0] & !responder_flags_allowed(&config) != 0 {
                         return Err(CryptoError::Parameter(
                             "Handshake failed: reserved bit set in responder flags (#10)".to_string(),
                         ));
                     }
 
+                    let server_composite = server_auth_flag[0] & hs_flags::RESPONDER_COMPOSITE != 0;
+                    if server_composite && server_auth_flag[0] & hs_flags::RESPONDER_SELF_AUTH == 0 {
+                        return Err(CryptoError::Parameter(
+                            "Handshake failed: composite identity flag without self-authentication (#10)".to_string(),
+                        ));
+                    }
                     if server_auth_flag[0] & hs_flags::RESPONDER_SELF_AUTH != 0 {
-                        let server_dsa_pub = CommonProcessor::read_vec(&mut reader).await?;
-                        ensure_field_len("#11 responder ML-DSA pub", server_dsa_pub.len(), backend::mldsa_pub_len(&config.pqc_dsa_algo))?;
+                        let (server_id, server_dsa_pub) = WireIdentity::read(
+                            &mut reader,
+                            server_composite,
+                            &config,
+                            "#11 responder identity",
+                        )
+                        .await?;
                         tb.append_lp(&server_dsa_pub); // #11
 
                         let sig = CommonProcessor::read_vec(&mut reader).await?;
-                        ensure_field_len("sig_R", sig.len(), backend::mldsa_sig_len(&config.pqc_dsa_algo))?;
+                        ensure_field_len("sig_R", sig.len(), server_id.signature_len(&config))?;
 
                         let server_kem_pub = CommonProcessor::read_vec(&mut reader).await?;
                         // #12 is OPTIONAL: empty when the responder publishes no static
@@ -1835,13 +2034,24 @@ impl NetworkProcessor {
                             let pubkey_der = crate::utils::unwrap_from_pem(pubkey_pem, "PUBLIC KEY")?;
                             let pinned_raw_pub = crate::utils::unwrap_pqc_pub_from_spki(&pubkey_der, &config.pqc_dsa_algo)?;
                             
-                            if pinned_raw_pub != server_dsa_pub {
-                                return Err(CryptoError::Parameter("Server public key mismatch with pinned key".to_string()));
+                            // An ML-DSA key-file pin: a composite responder cannot match it.
+                            match &server_id {
+                                WireIdentity::MlDsa(pk) if pinned_raw_pub == *pk => {}
+                                _ => return Err(CryptoError::Parameter("Server public key mismatch with pinned key".to_string())),
                             }
                         }
 
                         if let Some(expected_fp) = config.target_sign_fp {
-                            let actual_fp: [u8; 32] = Sha3_256::digest(&server_dsa_pub).into();
+                            // The kind of the pin must match the kind presented,
+                            // so neither can stand in for the other.
+                            if config.target_sign_composite != server_composite {
+                                return Err(CryptoError::Parameter(format!(
+                                    "Server presented {} identity but the ticket pins {} one (MITM or wrong ticket)",
+                                    if server_composite { "a composite" } else { "an ML-DSA" },
+                                    if config.target_sign_composite { "a composite" } else { "an ML-DSA" },
+                                )));
+                            }
+                            let actual_fp: [u8; 32] = server_id.fingerprint();
                             if actual_fp != expected_fp {
                                 return Err(CryptoError::Parameter("Server PQC public key fingerprint mismatch (MITM detected!)".to_string()));
                             }
@@ -1856,17 +2066,15 @@ impl NetworkProcessor {
 
                         // Verify sig_R over the full transcript (#1–#12) with the
                         // pin-checked #11 (server_dsa_pub).
-                        if !backend::pqc_verify(&config.pqc_dsa_algo, &server_dsa_pub, tb.snapshot(), &sig, handshake_ctx(&config))? {
-                            return Err(CryptoError::SignatureVerification);
-                        }
-                        eprintln!("Server authenticated successfully (auth: {}).", config.pqc_dsa_algo);
+                        server_id.verify(&config, tb.snapshot(), &sig)?;
+                        eprintln!("Server authenticated successfully (auth: {}).", server_id.label(&config));
                         
                         if let Some(ref source) = self.cached_allowlist {
                             // Client side: we are pinning which SERVER we will talk
                             // to, so membership (any grant) is what matters — grants
                             // gate a server authorizing a client, not the reverse.
                             let allowlist = source.current().await?;
-                            let hash: [u8; 32] = Sha3_256::digest(&server_dsa_pub).into();
+                            let hash: [u8; 32] = server_id.fingerprint();
                             if !allowlist.contains_key(&hash) {
                                 return Err(CryptoError::Parameter("Server not in allowlist".to_string()));
                             }
@@ -2572,6 +2780,131 @@ mod tests {
         let (p_priv, p_pub) = backend::generate_ecc_key_pair("prime256v1").unwrap();
         assert!(backend::ecc_dh(&a_priv, &p_pub, None).is_err());
         assert!(backend::ecc_dh(&p_priv, &a_pub, None).is_err());
+    }
+
+    fn shared_tri() -> crate::composite_sig::SharedTriSecret {
+        static T: std::sync::OnceLock<crate::composite_sig::SharedTriSecret> = std::sync::OnceLock::new();
+        T.get_or_init(|| {
+            crate::composite_sig::SharedTriSecret(std::sync::Arc::new(
+                crate::composite_sig::TriSecretKey::generate().unwrap(),
+            ))
+        })
+        .clone()
+    }
+
+    /// An ML-DSA-65 identity key file in `dir`; returns (path, fingerprint).
+    fn mldsa_identity(dir: &std::path::Path) -> (String, [u8; 32]) {
+        let (sk, pk, _) = backend::pqc_keygen_dsa("ML-DSA-65").unwrap();
+        let path = dir.join("id.pem");
+        std::fs::write(
+            &path,
+            crate::utils::wrap_to_pem(&crate::utils::wrap_pqc_priv_to_pkcs8(&sk, "ML-DSA-65").unwrap(), "PRIVATE KEY"),
+        )
+        .unwrap();
+        (path.to_str().unwrap().to_string(), Sha3_256::digest(&pk).into())
+    }
+
+    /// One mock file-receive handshake with authentication. The client pins
+    /// the server through the ticket (`pin`: fingerprint, composite?).
+    /// `client_v4` false gives the client only the v3 ALPN (an old peer).
+    async fn mock_auth_handshake(
+        mut server: CryptoConfig,
+        mut client: CryptoConfig,
+        client_v4: bool,
+        pin: Option<([u8; 32], bool)>,
+    ) -> (bool, bool) {
+        let net = MockNetwork::new();
+        let server_id = P2pPeerId::new([1; 32]);
+        let client_id = P2pPeerId::new([2; 32]);
+        let all = vec![P2pProtocol(crate::network::ALPN_FILE_V4), P2pProtocol(ALPN_FILE)];
+        let server_ep = Arc::new(net.register(server_id, all.clone()));
+        let client_ep = Arc::new(net.register(
+            client_id,
+            if client_v4 { all } else { vec![P2pProtocol(ALPN_FILE)] },
+        ));
+        server.serve_chat = true;
+        server.handshake_timeout = 10;
+        client.handshake_timeout = 10;
+        let addr = server_ep.local_addr().await.unwrap();
+        let ticket = match pin {
+            Some((fp, true)) => Ticket::new_composite(addr, fp, None),
+            Some((fp, false)) => Ticket::new(addr, Some(fp), None),
+            None => Ticket::new(addr, None, None),
+        };
+        client.connect_addr = Some(ticket.to_string());
+        let server_proc = NetworkProcessor::new(server, server_ep, Arc::new(TestIOProvider));
+        let client_proc = NetworkProcessor::new(client, client_ep, Arc::new(TestIOProvider));
+        let server_task = tokio::spawn(async move {
+            server_proc.run_listen_once_with_progress(|_| {}, |_| {}, None).await
+        });
+        let client_ok = client_proc.run_connect().await.is_ok();
+        let server_ok = matches!(
+            tokio::time::timeout(Duration::from_secs(20), server_task).await,
+            Ok(Ok(Ok(())))
+        );
+        (client_ok, server_ok)
+    }
+
+    /// Composite identities on both sides under v4: the client pins the
+    /// server's composite fingerprint (ticket v2) and presents its own.
+    #[tokio::test]
+    async fn composite_identities_authenticate_under_v4() {
+        let tri = shared_tri();
+        let fp = tri.0.public().fingerprint();
+        let mut server = CryptoConfig::default();
+        server.tri_identity = Some(tri.clone());
+        server.allow_unauth = true;
+        let mut client = CryptoConfig::default();
+        client.tri_identity = Some(tri);
+        assert_eq!(mock_auth_handshake(server, client, true, Some((fp, true))).await, (true, true));
+    }
+
+    /// A composite pin is not satisfied by an ML-DSA server identity, and a
+    /// client holding one refuses to fall back to v3 (which cannot carry it).
+    #[tokio::test]
+    async fn a_composite_pin_cannot_be_downgraded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mldsa, _) = mldsa_identity(dir.path());
+        let fp = shared_tri().0.public().fingerprint();
+
+        let mut server = CryptoConfig::default();
+        server.signing_privkey = Some(mldsa);
+        server.allow_unauth = true;
+        let (c, _) = mock_auth_handshake(server, CryptoConfig::default(), true, Some((fp, true))).await;
+        assert!(!c, "an ML-DSA server satisfied a composite pin");
+
+        let mut server = CryptoConfig::default();
+        server.tri_identity = Some(shared_tri());
+        server.allow_unauth = true;
+        let (c, _) = mock_auth_handshake(server, CryptoConfig::default(), false, Some((fp, true))).await;
+        assert!(!c, "a composite pin went through over v3");
+    }
+
+    /// A server holding both identities presents the one the client pinned
+    /// (#7): the ML-DSA one for an old v1 ticket, the composite one for v2.
+    #[tokio::test]
+    async fn a_dual_identity_server_presents_what_was_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mldsa, mldsa_fp) = mldsa_identity(dir.path());
+        let tri = shared_tri();
+        let tri_fp = tri.0.public().fingerprint();
+        let server = || {
+            let mut c = CryptoConfig::default();
+            c.signing_privkey = Some(mldsa.clone());
+            c.tri_identity = Some(tri.clone());
+            c.allow_unauth = true;
+            c
+        };
+        for (pin, v4) in [((mldsa_fp, false), true), ((tri_fp, true), true), ((mldsa_fp, false), false)] {
+            assert_eq!(
+                mock_auth_handshake(server(), CryptoConfig::default(), v4, Some(pin)).await,
+                (true, true),
+                "pin composite={} v4={v4}",
+                pin.1
+            );
+        }
+        // And a pin of the wrong kind for the right key bytes does not pass.
+        assert!(!mock_auth_handshake(server(), CryptoConfig::default(), true, Some((tri_fp, false))).await.0);
     }
 
     #[test]

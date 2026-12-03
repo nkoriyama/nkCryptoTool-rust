@@ -312,6 +312,14 @@ pub struct CryptoConfig {
 
     // MITM verification fingerprints
     pub target_sign_fp: Option<[u8; 32]>,
+    /// P2P initiator: `target_sign_fp` is a composite-identity fingerprint
+    /// (from a ticket v2). The responder must then authenticate with that
+    /// composite identity, which only the v4 handshake carries.
+    pub target_sign_composite: bool,
+    /// P2P: this node's composite identity (`--tri-id`, from the keyring).
+    /// Used to authenticate in v4 handshakes (Ed25519 AND ML-DSA-87 must both
+    /// verify); the ML-DSA identity, if any, still serves v3 peers and pins.
+    pub tri_identity: Option<crate::composite_sig::SharedTriSecret>,
     pub target_enc_fp: Option<[u8; 32]>,
 
     // Relay settings
@@ -412,6 +420,8 @@ impl Default for CryptoConfig {
             pairing_grants: 0,
             transport: TransportKind::default(),
             target_sign_fp: None,
+            target_sign_composite: false,
+            tri_identity: None,
             target_enc_fp: None,
             no_relay: false,
             relay_url: None,
