@@ -26,6 +26,13 @@ struct Args {
     #[arg(long)]
     sign: bool,
 
+    /// Let `--mode ecc` encrypt or sign. Without it those are refused: their
+    /// output is protected by P-256 alone, with no post-quantum layer, and
+    /// readable (or forgeable) the day elliptic-curve cryptography falls.
+    /// Decrypting and verifying existing ECC files never need it.
+    #[arg(long)]
+    allow_classical_only: bool,
+
     #[arg(long)]
     verify: bool,
 
@@ -831,6 +838,9 @@ async fn async_main() -> anyhow::Result<()> {
         anyhow::bail!("No operation specified")
     };
 
+    if let Some(refusal) = ecc_only_refusal(mode, operation, args.allow_classical_only) {
+        anyhow::bail!("{refusal}");
+    }
     if let Some(w) = ecc_only_warning(mode, operation) {
         eprintln!("{w}");
     }
@@ -3957,6 +3967,28 @@ fn ecc_only_warning(mode: CryptoMode, operation: Operation) -> Option<&'static s
     }
 }
 
+/// `--mode ecc` encryption and signing are refused unless the caller opts in
+/// with `--allow-classical-only` (2026-12, after NSA's advisory and the
+/// reading that 256-bit elliptic curves may be weaker than assumed). Every
+/// other mode pairs P-256 with ML-KEM / ML-DSA, so only this one leaves new
+/// output with no post-quantum protection at all. Reading existing ECC
+/// output (decrypt, verify) is never refused.
+fn ecc_only_refusal(mode: CryptoMode, operation: Operation, allowed: bool) -> Option<String> {
+    if mode != CryptoMode::ECC || allowed {
+        return None;
+    }
+    let (what, instead) = match operation {
+        Operation::Encrypt => ("encrypt", "--mode hybrid (P-256 + ML-KEM)"),
+        Operation::Sign => ("sign", "--mode pqc or --mode hybrid (ML-DSA)"),
+        _ => return None,
+    };
+    Some(format!(
+        "--mode ecc refuses to {what}: the output would be protected by P-256 alone, with no \
+         post-quantum layer. Use {instead}. If you must produce ECC-only output (for example \
+         for a peer that cannot use anything else), add --allow-classical-only."
+    ))
+}
+
 /// `--gen-keybundle --mode ecc` binds only the P-256 key, so senders who encrypt
 /// to the bundle get ECC-only files. The bundle itself is still signed with
 /// ML-DSA, so its authenticity is not the concern; what it hands out is.
@@ -3968,7 +4000,27 @@ const ECC_ONLY_KEYBUNDLE_WARNING: &str =
 #[cfg(test)]
 mod tests {
     use super::resolve_key_path;
-    use super::{ecc_only_warning, CryptoMode, Operation};
+    use super::{ecc_only_refusal, ecc_only_warning, CryptoMode, Operation};
+
+    #[test]
+    fn ecc_only_encrypt_and_sign_are_refused_without_the_opt_in() {
+        for op in [Operation::Encrypt, Operation::Sign] {
+            assert!(ecc_only_refusal(CryptoMode::ECC, op, false).is_some(), "{op:?}");
+            assert!(ecc_only_refusal(CryptoMode::ECC, op, true).is_none(), "{op:?} opted in");
+            assert!(ecc_only_refusal(CryptoMode::Hybrid, op, false).is_none());
+            assert!(ecc_only_refusal(CryptoMode::PQC, op, false).is_none());
+        }
+        // Reading existing ECC output, and key generation, are not refused.
+        for op in [
+            Operation::Decrypt,
+            Operation::Verify,
+            Operation::GenerateEncKey,
+            Operation::GenerateSignKey,
+            Operation::Fingerprint,
+        ] {
+            assert!(ecc_only_refusal(CryptoMode::ECC, op, false).is_none(), "{op:?}");
+        }
+    }
 
     /// Creating ECC-only output warns; reading existing ECC output never does,
     /// and no other mode warns at all.

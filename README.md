@@ -472,6 +472,8 @@ Linux 環境では、TPM デバイス (`/dev/tpmrm0` 等) へのアクセス権�
 ## **使用法**
 
 `nkct` は、ECC モード (`--mode ecc`)、PQC モード (`--mode pqc`)、Hybrid モード (`--mode hybrid`) の 3 つのモードで動作します。
+**ECC モードでの暗号化と署名は、既定で拒否します**（出力が P-256 だけで守られ、耐量子の層がないため）。
+既存の ECC ファイルの復号と検証はそのまま使えます。どうしても ECC だけの出力が必要なときは `--allow-classical-only` を付けてください。
 
 ### **鍵ペアの生成**
 
@@ -524,7 +526,7 @@ NKKB KeyBundle** に暗号化します。KeyBundle は受信者の ML-DSA-65 ide
         --recipient-fingerprint <64-hex> \
         --output-file <encrypted.bin> <input.txt>
     ```
-    `--mode ecc` / `--mode hybrid` も同じ形 (KeyBundle が対応 usage の鍵を持つ必要がある)。
+    `--mode hybrid` も同じ形 (KeyBundle が対応 usage の鍵を持つ必要がある)。`--mode ecc` は `--allow-classical-only` が必要。
 
 * **AEAD アルゴリズムの指定**: 全モードで `--aead-algo <ALGO>` (例: `AES-256-GCM` (default), `ChaCha20-Poly1305`)
 
@@ -550,8 +552,9 @@ NKKB KeyBundle** に暗号化します。KeyBundle は受信者の ML-DSA-65 ide
 
 * **署名**:
     ```bash
-    nkct --mode ecc --sign --signing-privkey <priv.key> --signature <file.sig> <input.txt>
+    nkct --mode pqc --sign --signing-privkey <priv.key> --signature <file.sig> <input.txt>
     ```
+    `--mode ecc`（P-256 ECDSA だけ）で署名するには `--allow-classical-only` が必要。
     オプション: `--digest-algo SHA3-512` (default), `SHA3-256`, `SHA-256` 等。
     keyring 取り込み済みなら `--signing-privkey` は省略可 ([USAGE.md §3.1](./USAGE.md))。
 * **検証**:

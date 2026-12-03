@@ -37,7 +37,8 @@ nkct --mode pqc --gen-enc-key --key-dir keys
 #   → keys/private_enc_pqc.key , keys/public_enc_pqc.key
 ```
 
-- ecc: `--mode ecc`（`*_sign_ecc.key` / `*_enc_ecc.key`）。
+- ecc: `--mode ecc`（`*_sign_ecc.key` / `*_enc_ecc.key`）。**暗号化と署名は既定で拒否する**（P-256 だけで、
+  耐量子の層がない）。復号と検証はそのまま。ECC だけの出力がどうしても必要なら `--allow-classical-only` を付ける。
 - hybrid: `--mode hybrid --gen-enc-key` で ML-KEM と P-256 の 2 対（`public_enc_hybrid_mlkem.key`
   / `public_enc_hybrid_ecdh.key` と各 private）。署名 identity は常に ML-DSA-65。
 - TPM 封印: どの生成にも `--use-tpm` を足す。
@@ -250,7 +251,7 @@ nkct --mode pqc --sign \
 ```
 - ダイジェストは `--digest-algo`（既定 `SHA3-512`）で変更可。検証側は指定不要（署名から自動認識）。
 - **`--mode hybrid` の署名は ML-DSA だけ**で、`--mode pqc` と同じ署名になる（P-256 ECDSA との二重署名ではない）。
-  `hybrid` が二重になるのは暗号化（P-256 ECDH ＋ ML-KEM）の側だけ。`--mode ecc` の署名は P-256 ECDSA だけ。
+  `hybrid` が二重になるのは暗号化（P-256 ECDH ＋ ML-KEM）の側だけ。`--mode ecc` の署名は P-256 ECDSA だけで、`--allow-classical-only` を付けないと拒否される。
 
 ### 3.1 鍵リングで鍵ファイル指定を省略する（GPG 風）
 
