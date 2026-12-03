@@ -129,13 +129,11 @@ fn composite_pub_len() -> usize {
 }
 
 /// Whether this node presents its composite identity in this handshake:
-/// only under v4, only when it has one, and never for pairing (which still
-/// exchanges ML-DSA KeyBundles; Phase 1 step 6).
+/// only under v4 and only when it has one. Pairing included: the client then
+/// sends a v2 KeyBundle of that identity, and the server checks the bundle
+/// against the identity the handshake verified.
 fn uses_composite_identity(config: &CryptoConfig) -> bool {
-    config.handshake_v4
-        && config.tri_identity.is_some()
-        && !config.pairing_mode
-        && !config.copy_bundle
+    config.handshake_v4 && config.tri_identity.is_some()
 }
 
 /// FIPS 204 signature context for the iroh handshake (KEY_EXCHANGE_DESIGN.md
@@ -660,10 +658,8 @@ impl NetworkProcessor {
         enc_fp: Option<[u8; 32]>,
     ) -> Ticket {
         match &self.config.tri_identity {
-            Some(tri) if !self.config.serve_pairing => {
-                Ticket::new_composite(addr, tri.0.public().fingerprint(), enc_fp)
-            }
-            _ => Ticket::new(addr, sign_fp, enc_fp),
+            Some(tri) => Ticket::new_composite(addr, tri.0.public().fingerprint(), enc_fp),
+            None => Ticket::new(addr, sign_fp, enc_fp),
         }
     }
 
@@ -1839,6 +1835,15 @@ impl NetworkProcessor {
                 }
                 // A composite pin can only be satisfied by the v4 handshake;
                 // a server that picked v3 cannot present that identity.
+                // Likewise a --copy-bundle with the composite identity: its v2
+                // bundle has to match the identity the handshake presents.
+                if config.copy_bundle && config.tri_identity.is_some() && !config.handshake_v4 {
+                    return Err(CryptoError::Parameter(
+                        "--copy-bundle --tri-id needs the v4 handshake, but the server only \
+                         speaks v3; pair without --tri-id (ML-DSA identity) instead"
+                            .to_string(),
+                    ));
+                }
                 if config.target_sign_composite && !config.handshake_v4 {
                     return Err(CryptoError::Parameter(
                         "the ticket pins a composite identity, which needs the v4 handshake, \

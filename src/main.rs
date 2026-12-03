@@ -2006,6 +2006,7 @@ fn keyring_bundle_keys_tri(
     label: &str,
     mode: CryptoMode,
     kem_algo: Option<&str>,
+    passphrase: Option<Zeroizing<String>>,
 ) -> anyhow::Result<(nkct::composite_sig::TriSecretKey, Vec<BundleEncKey>)> {
     use nkct::keyring::{KeyringStore, TRI_ID_ALGO};
 
@@ -2027,7 +2028,10 @@ fn keyring_bundle_keys_tri(
         );
     };
     let enc_slots = enc_slot_records(&store, &db, identity, mode, kem_algo)?;
-    let pass = prompt_keyring_passphrase(identity)?;
+    let pass = match passphrase {
+        Some(p) => p,
+        None => prompt_keyring_passphrase(identity)?,
+    };
     let owner = store
         .unlock_tri_identity(identity, &pass)
         .map_err(|e| anyhow::anyhow!("{identity}:{TRI_ID_ALGO}: {e}"))?;
@@ -2877,6 +2881,7 @@ fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
             handle,
             mode,
             args.kem_algo.as_deref(),
+            None,
         )?;
         let keys: Vec<_> = enc_keys
             .into_iter()
@@ -3131,16 +3136,48 @@ async fn run_copy_bundle(mut config: CryptoConfig, mode: CryptoMode) -> anyhow::
         .keybundle_handle
         .clone()
         .ok_or_else(|| anyhow::anyhow!("--copy-bundle requires --keybundle-handle <name>"))?;
-    let (bytes, fp) = build_keybundle_bytes(
-        &config.key_dir,
-        mode,
-        &handle,
-        config.signing_privkey.as_deref(),
-        config.signing_pubkey.as_deref(),
-        config.pqc_kem_algo_explicit.then_some(config.pqc_kem_algo.as_str()),
-        config.keyring_db.as_deref(),
-        config.passphrase.clone(),
-    )?;
+    let kem_algo = config.pqc_kem_algo_explicit.then_some(config.pqc_kem_algo.clone());
+    let (bytes, fp) = if let Some(tri) = config.tri_identity.clone() {
+        // --tri-id: the handshake presents the composite identity, so the
+        // bundle is the v2 bundle of that same identity.
+        let (owner, enc_keys) = keyring_bundle_keys_tri(
+            config.keyring_db.as_deref(),
+            &config.key_dir,
+            &handle,
+            mode,
+            kem_algo.as_deref(),
+            config.passphrase.clone(),
+        )?;
+        let fp = owner.public().fingerprint();
+        if fp != tri.0.public().fingerprint() {
+            anyhow::bail!(
+                "--copy-bundle --tri-id: the bundle identity for {handle:?} is not the P2P \
+                 composite identity; use the same --keybundle-handle for both"
+            );
+        }
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let keys: Vec<_> = enc_keys
+            .into_iter()
+            .map(|(usage, key)| (usage, key, created_at, None))
+            .collect();
+        let bytes = nkct::keybundle::build_signed_tri(&owner, &handle, created_at, &keys)
+            .map_err(|e| anyhow::anyhow!("build keybundle: {e}"))?;
+        (bytes, fp)
+    } else {
+        build_keybundle_bytes(
+            &config.key_dir,
+            mode,
+            &handle,
+            config.signing_privkey.as_deref(),
+            config.signing_pubkey.as_deref(),
+            kem_algo.as_deref(),
+            config.keyring_db.as_deref(),
+            config.passphrase.clone(),
+        )?
+    };
     eprintln!(
         "[copy-bundle] sending KeyBundle (handle {handle:?}, fingerprint {})",
         &hex::encode(fp)[..16]

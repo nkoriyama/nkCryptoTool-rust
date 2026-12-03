@@ -183,9 +183,12 @@ fn register(req: &PairingRequest, client_fp: [u8; 32], config: &CryptoConfig) ->
     }
 
     // 2. KeyBundle: pin to the handshake-verified client fingerprint. If the
-    //    bundle owner is not the connecting identity, parse_and_verify rejects it
-    //    at step 1 (owner fingerprint != pin) — this IS refinement 1.
-    let vb = crate::keybundle::parse_and_verify(&req.keybundle_bytes, PAIRING_IDENTITY_DSA, &client_fp)
+    //    bundle owner is not the connecting identity, verification rejects it
+    //    (owner fingerprint != pin) — this IS refinement 1. The pin also picks
+    //    the version: a client that authenticated with its ML-DSA identity
+    //    must send a v1 bundle of that key, one that authenticated with its
+    //    composite identity (v4 handshake, --tri-id) a v2 bundle of it.
+    let vb = crate::keybundle::parse_and_verify_any(&req.keybundle_bytes, PAIRING_IDENTITY_DSA, &client_fp)
         .map_err(|e| format!("KeyBundle rejected (must be self-signed by the connecting identity): {e}"))?;
 
     // 3. Handle → filename safety.
@@ -423,6 +426,31 @@ mod tests {
             "the fingerprint must receive exactly the configured grants"
         );
         assert!(store.get("alice").unwrap().is_some(), "bundle must be stored in the keyring");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client that authenticated with its composite identity registers its
+    /// v2 bundle; the bundle version must match the identity it connected as.
+    #[test]
+    fn register_takes_a_v2_bundle_from_a_composite_client() {
+        let tri = crate::composite_sig::TriSecretKey::generate().unwrap();
+        let tri_fp = tri.public().fingerprint();
+        let keys = vec![(crate::keybundle::KEY_USAGE_ENC, vec![7u8; 1568], 1000u64, None)];
+        let v2 = crate::keybundle::build_signed_tri(&tri, "carol", 1000, &keys).unwrap();
+        let (v1, mldsa_fp) = sample_bundle("carol");
+
+        let dir = tmp_dir(&format!("tri-{:02x}", tri_fp[0]));
+        let config = base_config(&dir, "T", future());
+        let req = |b: &Vec<u8>| PairingRequest { token: "T".into(), keybundle_bytes: b.clone() };
+        // Cross-pairings fail: v2 bundle under an ML-DSA handshake identity,
+        // v1 bundle under a composite one.
+        assert!(register(&req(&v2), mldsa_fp, &config).is_err());
+        assert!(register(&req(&v1), tri_fp, &config).is_err());
+        let msg = register(&req(&v2), tri_fp, &config).expect("composite registration");
+        assert!(msg.contains("registered carol"));
+        let store = crate::keyring::KeyringStore::open(&dir.join("keyring.db")).unwrap();
+        assert_eq!(store.grants(&tri_fp).unwrap(), crate::keyring::GRANT_ALL);
+        assert_eq!(store.get("carol").unwrap().unwrap().fingerprint, tri_fp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -18,6 +18,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **ペアリングでも 3 鍵の複合 ID を使えるようにした（`--serve-pairing` / `--copy-bundle` に `--tri-id`）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 6 段目の前半）。
+  v4 ハンドシェイク（`nkct/pairing/2`）で複合 ID どうしが認証し、クライアントは自分の複合 ID の v2 の束を送る。
+  サーバは束を、接続時に認証した ID の指紋に対して検証する（ML-DSA の ID なら v1 の束、複合 ID なら v2 の束しか通らない）。
+  `--copy-bundle --tri-id` はサーバが v3 しか話さないときは止まる（`--tri-id` なしなら従来どおり）。
 - **P2P の認証に 3 鍵の複合 ID を使えるようにした（`--tri-id`）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 5 段目の後半）。
   v4 ハンドシェイクで、開始側・応答側とも複合 ID（Ed25519 ‖ ML-DSA-87）で署名し、両方が通らないと受け付けない。
   ID の種類はフラグ（#5 bit2 / #10 bit1）で示し、どちらを要求するかは検証側の pin が決める。
