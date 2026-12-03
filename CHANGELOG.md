@@ -18,6 +18,11 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **MLS グループチャットに suite `0xF103` を足し、新しい保存場所の既定にした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 3a）。
+  X25519 + ML-KEM-1024、HKDF-SHA256 + AES-256-GCM、Ed25519 ‖ ML-DSA-87。保存場所は作ったときのスイートを記録し、
+  それより前からある保存場所は `0xF101` のまま動く（MLS はグループのスイートを変えられないので、移るには新しい保存場所で
+  グループを作り直す。手順は [移行ガイド §8.5](./docs/guides/PQ_MIGRATION_GUIDE.md)）。スイートの違う KeyPackage / Welcome は
+  理由を示して拒否する。KDF を SHA-256 のままにしたのは、グループ ID の 32 バイトを変えないため。
 - **実験: P2P の鍵交換にも HQC-192 を加えた（v4+HQC）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 2 の P2P 部分）。
   feature `experimental-hqc` のビルド同士は、P-384 + ML-KEM-1024 + HQC-192 で鍵を共有する（ALPN `nkct/shell/3+hqc1` など。
   どれか 1 つが破られずに残れば、記録された通信は読めない）。機能なしのビルドとは自動で v4 に戻る。

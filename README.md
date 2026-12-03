@@ -603,9 +603,16 @@ P2P トランスポート Iroh を使用した、PQC 認証付きの安全な通
 
 3 人以上で End-to-End 暗号化チャットを行うためのモード。RFC 9420 (MLS) を準拠し、
 [`mls-rs`](https://crates.io/crates/mls-rs) を **完全にハイブリッド PQC ciphersuite で**
-ラップした自前 `CipherSuiteProvider` (private-use suite ID `0xF101`) を実装している。
+ラップした自前 `CipherSuiteProvider` (private-use suite ID `0xF103` / `0xF101`) を実装している。
 
-* **暗号スイート構成 (`0xF101`)**:
+* **暗号スイート構成 (`0xF103`、新しい保存場所の既定)**:
+    - 署名: Ed25519 ‖ ML-DSA-87 (FIPS 204) — 連結ハイブリッド
+    - KEM: X25519 ‖ ML-KEM-1024 (FIPS 203) — X-Wing と同じ構造の結合
+    - KDF/Hash: SHA-256 / SHAKE-256
+    - AEAD: AES-256-GCM
+    - 保存場所はスイートを 1 つ記録し、`0xF103` 以前の保存場所は `0xF101` のまま。スイートの違う保存場所同士は同じグループに入れない
+      ([移行ガイド §8.5](./docs/guides/PQ_MIGRATION_GUIDE.md))。
+* **暗号スイート構成 (`0xF101`、従来)**:
     - 署名: Ed25519 ‖ ML-DSA-65 (FIPS 204) — 連結ハイブリッド
     - KEM: X25519 ‖ ML-KEM-768 (FIPS 203) — X-Wing 結合 (draft-connolly-cfrg-xwing-kem-01)
     - KDF/Hash: SHA-256 / SHAKE-256
@@ -786,7 +793,7 @@ Members / Messages / 入力欄 / Add Member サブフォーム。すべての操
 > 制御文字・bidi 文字は空白に置換される。理由は
 > [`docs/security/SECURITY_PROFILE_GUI.md`](./docs/security/SECURITY_PROFILE_GUI.md) §1.12。
 
-> **設計上の注**: ハイブリッド suite (`0xF101`) のみを公開するため、クラシカルピア
+> **設計上の注**: ハイブリッド suite (`0xF103` / `0xF101`) のみを公開するため、クラシカルピア
 > (RFC 9420 標準スイートのみ実装) とは通信できない。Plan §1 「PQC mandatory」が
 > 意図された制約。
 

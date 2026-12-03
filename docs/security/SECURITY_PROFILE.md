@@ -298,14 +298,17 @@ V1.1.0 より、ファイル復号時に **Two-Pass (2回読み込み) 方式**�
 3 人以上のグループ E2EE を提供する追加レイヤ。RFC 9420 準拠の `mls-rs` を、自前の
 ハイブリッド `CipherSuiteProvider` で **完全に PQC ciphersuite に包んだ** 構成。
 
-### 7.1 ハイブリッドスイート `0xF101` の構成
+### 7.1 ハイブリッドスイート `0xF103` / `0xF101` の構成
 
-| 役割 | アルゴリズム | 標準 / 仕様 |
-|---|---|---|
-| 署名 | Ed25519 ‖ ML-DSA-65 | RFC 8032 + FIPS 204、連結ハイブリッド |
-| KEM | X25519 ‖ ML-KEM-768 | RFC 7748 + FIPS 203、X-Wing combiner (`draft-connolly-cfrg-xwing-kem-01`) |
-| KDF / Hash | SHA-256 / SHAKE-256 | NIST SP 800-185 |
-| AEAD | AES-128-GCM | NIST SP 800-38D |
+| 役割 | `0xF103`（新しい保存場所の既定） | `0xF101`（従来） | 標準 / 仕様 |
+|---|---|---|---|
+| 署名 | Ed25519 ‖ ML-DSA-87 | Ed25519 ‖ ML-DSA-65 | RFC 8032 + FIPS 204、連結ハイブリッド |
+| KEM | X25519 ‖ ML-KEM-1024 | X25519 ‖ ML-KEM-768 | RFC 7748 + FIPS 203、X-Wing combiner (`draft-connolly-cfrg-xwing-kem-01`。1024 との組は同じ構造の結合) |
+| KDF / Hash | SHA-256 / SHAKE-256 | SHA-256 / SHAKE-256 | NIST SP 800-185 |
+| AEAD | AES-256-GCM | AES-128-GCM | NIST SP 800-38D |
+
+スイートは保存場所ごとに 1 つ（`mls:suite` に記録）。`0xF103` 以前の保存場所は `0xF101` のまま動き、
+スイートの違う KeyPackage / Welcome は拒否する（PQ 多様化 Phase 3a）。
 
 **連結 (concat) 設計の保証**: 古典側 (Ed25519 / X25519) と PQC 側 (ML-DSA / ML-KEM)
 のどちらか **一方だけ** が破られても、もう一方が安全性を維持する。両方を同時に破る
