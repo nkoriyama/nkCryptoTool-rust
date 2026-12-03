@@ -199,6 +199,9 @@ const TBL_PK_SEEN: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pk_seen
 const TBL_PK_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pk_meta");
 const PK_SEQ_KEY: &[u8] = b"seq_next";
 const PK_CURSOR_KEY: &[u8] = b"inbox_cursor";
+/// Which kind of identity signs the store's prekeys (u64 BE; see
+/// `prekey::SIGNER_KIND_*`). Absent on stores made before it existed.
+const PK_SIGNER_KIND_KEY: &[u8] = b"signer_kind";
 const PK_STATIC_KEY: &[u8] = b"static";
 
 /// Sentinel table: a single encrypted record used to verify the DEK is correct
@@ -3103,6 +3106,18 @@ impl RedbPrekeyStore {
         }
         wtx.commit()
             .map_err(|e| RedbStorageError::Backend(e.to_string()))
+    }
+
+    /// The kind of identity that signs this store's prekeys (see
+    /// `prekey::SIGNER_KIND_*`), or `None` for a store that predates the
+    /// record (those were all ML-DSA).
+    pub fn signer_kind(&self) -> Result<Option<u64>, RedbStorageError> {
+        self.meta_get_u64(PK_SIGNER_KIND_KEY)
+    }
+
+    /// Record the kind of identity that signs this store's prekeys.
+    pub fn set_signer_kind(&self, kind: u64) -> Result<(), RedbStorageError> {
+        self.meta_set_u64(PK_SIGNER_KIND_KEY, kind)
     }
 
     /// Reserve `count` consecutive ids, returning the first. The counter is a

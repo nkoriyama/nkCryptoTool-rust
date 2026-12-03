@@ -60,6 +60,78 @@ const PREKEY_CTX: &[u8] = b"nkct-prekey-v1";
 /// while leaving headroom for any context/encoding overhead.
 const MAX_SIG_LEN: usize = 8 * 1024;
 
+/// Usage label of the composite (Online) prekey signature. Distinct from
+/// every other composite usage, so a prekey signature cannot stand in for a
+/// handshake, bundle or file signature, or the reverse.
+pub const PREKEY_USAGE_V2: &[u8] = b"nkct-prekey-v2";
+
+/// Store-recorded kind of the identity that signs a store's prekeys.
+pub const SIGNER_KIND_MLDSA: u64 = 1;
+pub const SIGNER_KIND_COMPOSITE: u64 = 2;
+
+/// The identity that signs prekeys (and the recipient bundle): the legacy
+/// ML-DSA-65 key (raw private bytes), or the composite identity.
+pub enum PrekeySigner<'a> {
+    MlDsa(&'a [u8]),
+    Composite(&'a crate::composite_sig::TriSecretKey),
+}
+
+/// The public side a sender verifies prekeys against, taken from the
+/// verified recipient bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityPub {
+    MlDsa(Vec<u8>),
+    Composite(crate::composite_sig::TriPublicKey),
+}
+
+impl IdentityPub {
+    /// The 32-byte id bound into every prekey signature and pinned by
+    /// senders: `SHA3-256(dsa_pub)` for ML-DSA, the composite fingerprint
+    /// (domain-separated, so the two never collide) for a composite one.
+    pub fn peer_id(&self) -> [u8; 32] {
+        match self {
+            Self::MlDsa(pk) => peer_id_from_dsa_pub(pk),
+            Self::Composite(pk) => pk.fingerprint(),
+        }
+    }
+
+    pub fn kind(&self) -> u64 {
+        match self {
+            Self::MlDsa(_) => SIGNER_KIND_MLDSA,
+            Self::Composite(_) => SIGNER_KIND_COMPOSITE,
+        }
+    }
+}
+
+impl PrekeySigner<'_> {
+    pub fn identity(&self) -> Result<IdentityPub> {
+        Ok(match self {
+            Self::MlDsa(sk) => IdentityPub::MlDsa(crate::backend::pqc_pub_from_priv_dsa(PREKEY_SIGN_ALGO, sk)?),
+            Self::Composite(sk) => IdentityPub::Composite(sk.public().clone()),
+        })
+    }
+
+    pub fn kind(&self) -> u64 {
+        match self {
+            Self::MlDsa(_) => SIGNER_KIND_MLDSA,
+            Self::Composite(_) => SIGNER_KIND_COMPOSITE,
+        }
+    }
+
+    /// Sign a prekey message: ML-DSA-65 under `PREKEY_CTX`, or an Online
+    /// composite signature (Ed25519 AND ML-DSA-87) under `PREKEY_USAGE_V2`.
+    /// SLH-DSA is not used per prekey: the session key blends the static
+    /// key with the prekey, so where both Ed25519 and ML-DSA fall, the
+    /// X-Wing KEMs have fallen too and a hash-based signature over the
+    /// prekeys would not keep the message confidential (design memo §4.3).
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
+        Ok(match self {
+            Self::MlDsa(sk) => crate::backend::pqc_sign(PREKEY_SIGN_ALGO, sk, msg, PREKEY_CTX)?,
+            Self::Composite(sk) => sk.sign(crate::composite_sig::Profile::Online, PREKEY_USAGE_V2, msg)?,
+        })
+    }
+}
+
 /// Errors from prekey generation, verification, or storage.
 #[derive(thiserror::Error, Debug)]
 pub enum PrekeyError {
@@ -121,12 +193,25 @@ impl SignedPrekey {
     /// (`SHA3-256(dsa_pub)`), not taken as a separate argument, so there is
     /// no way to verify against a peer id that disagrees with the key.
     pub fn verify(&self, dsa_pub: &[u8]) -> Result<bool> {
+        self.verify_for(&IdentityPub::MlDsa(dsa_pub.to_vec()))
+    }
+
+    /// Verify against the recipient identity of either kind. The kind comes
+    /// from the sender's verified recipient bundle, never from the prekey,
+    /// so a relay cannot pick the weaker check.
+    pub fn verify_for(&self, identity: &IdentityPub) -> Result<bool> {
         if self.xwing_pub.len() != XWING_PK_LEN {
             return Err(PrekeyError::BadPublicKeyLen(self.prekey_id, self.xwing_pub.len()));
         }
-        let peer_id = peer_id_from_dsa_pub(dsa_pub);
-        let msg = signed_message(&peer_id, self.prekey_id, &self.xwing_pub);
-        Ok(crate::backend::pqc_verify(PREKEY_SIGN_ALGO, dsa_pub, &msg, &self.signature, PREKEY_CTX)?)
+        let msg = signed_message(&identity.peer_id(), self.prekey_id, &self.xwing_pub);
+        Ok(match identity {
+            IdentityPub::MlDsa(pk) => {
+                crate::backend::pqc_verify(PREKEY_SIGN_ALGO, pk, &msg, &self.signature, PREKEY_CTX)?
+            }
+            IdentityPub::Composite(pk) => pk
+                .verify(crate::composite_sig::Profile::Online, PREKEY_USAGE_V2, &msg, &self.signature)
+                .is_ok(),
+        })
     }
 
     /// Serialize to the wire form:
@@ -197,9 +282,14 @@ pub struct GeneratedPrekey {
 /// public key matching `dsa_priv` (`SHA3-256(dsa_pub)`), computed here, so
 /// it always agrees with the signing key.
 pub fn generate(count: u32, start_id: u32, dsa_priv: &[u8]) -> Result<Vec<GeneratedPrekey>> {
+    generate_with(count, start_id, &PrekeySigner::MlDsa(dsa_priv))
+}
+
+/// [`generate`] for either kind of identity. The peer id bound into every
+/// signature is that identity's ([`IdentityPub::peer_id`]).
+pub fn generate_with(count: u32, start_id: u32, signer: &PrekeySigner) -> Result<Vec<GeneratedPrekey>> {
     let suite = build_at_rest_suite().ok_or(PrekeyError::Suite)?;
-    let dsa_pub = crate::backend::pqc_pub_from_priv_dsa(PREKEY_SIGN_ALGO, dsa_priv)?;
-    let recipient_peer_id = peer_id_from_dsa_pub(&dsa_pub);
+    let recipient_peer_id = signer.identity()?.peer_id();
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
         let prekey_id = start_id
@@ -213,7 +303,7 @@ pub fn generate(count: u32, start_id: u32, dsa_priv: &[u8]) -> Result<Vec<Genera
             return Err(PrekeyError::BadPublicKeyLen(prekey_id, xwing_pub.len()));
         }
         let msg = signed_message(&recipient_peer_id, prekey_id, &xwing_pub);
-        let signature = crate::backend::pqc_sign(PREKEY_SIGN_ALGO, dsa_priv, &msg, PREKEY_CTX)?;
+        let signature = signer.sign(&msg)?;
         out.push(GeneratedPrekey {
             signed: SignedPrekey { prekey_id, xwing_pub, signature },
             xwing_priv: sk,
@@ -262,6 +352,40 @@ impl PrekeyStore {
     /// first. The counter is a persistent high-water mark that never
     /// rewinds — even when every prekey has been consumed and the table is
     /// empty — so an id is never reused for a different keypair.
+    /// Check that `kind` is the kind of identity this store's prekeys are
+    /// signed with, recording it on first use. A store's prekeys must all be
+    /// verifiable against the one bundle senders hold, so mixing kinds
+    /// (e.g. init with the composite identity, maintain with the ML-DSA key)
+    /// is refused. A store with no record predates it and was ML-DSA.
+    pub fn check_signer_kind(&self, kind: u64) -> Result<()> {
+        let have = self.store.signer_kind()?;
+        match have {
+            Some(k) if k == kind => Ok(()),
+            None if self.count()? > 0 || self.load_identity()?.is_some() => {
+                if kind == SIGNER_KIND_MLDSA {
+                    self.store.set_signer_kind(kind)?;
+                    Ok(())
+                } else {
+                    Err(PrekeyError::Wire(
+                        "this prekey store was set up with an ML-DSA identity; switching it to the \
+                         composite identity would leave senders unable to verify its prekeys — \
+                         start a fresh store (new node key, new inbox slot)"
+                            .into(),
+                    ))
+                }
+            }
+            None => {
+                self.store.set_signer_kind(kind)?;
+                Ok(())
+            }
+            Some(k) => Err(PrekeyError::Wire(format!(
+                "this prekey store is signed by {}, not {} (start a fresh store to switch)",
+                if k == SIGNER_KIND_COMPOSITE { "the composite identity" } else { "an ML-DSA identity" },
+                if kind == SIGNER_KIND_COMPOSITE { "the composite identity" } else { "an ML-DSA identity" },
+            ))),
+        }
+    }
+
     pub fn reserve_ids(&self, count: u32) -> Result<u32> {
         Ok(self.store.reserve_ids(count)?)
     }

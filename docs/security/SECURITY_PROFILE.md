@@ -167,6 +167,8 @@ kem_ss = ML-KEM(static recipient KEM key)        ← Post-Quantum FS なし (鍵
 
 **緩和策**:
 - inbox 非同期配送: One-Time Prekey（PQXDH 風）で PQ-FS を達成（実装済み）。`--prekey-cmd init-identity|publish|seal|recv`。
+  `--tri-id` を付けると、受信者の束（v2）は 3 鍵の複合 ID で 3 つすべての署名、prekey は Ed25519 ‖ ML-DSA-87 の
+  2 つの署名になる（新しいストアで始める。既存の ML-DSA のストアを切り替えることはできない）。
 - ローカルファイル自己暗号化: 双方向交換も Prekey インフラも無いため原理的に PQ-FS 不可。長期 KEM 鍵の定期ローテーション（運用）が唯一の緩和策 → 手順は **[KEY_ROTATION_GUIDE.md](../guides/KEY_ROTATION_GUIDE.md)**。
 
 ### 5.2 メタデータ漏洩 (relay 経由時) 🟡
