@@ -331,15 +331,16 @@ V1.1.0 より、ファイル復号時に **Two-Pass (2回読み込み) 方式**�
 ### 7.3 永続化のリスクと緩和
 
 at-rest は **ハイブリッド PQC 鍵階層**で保護される（`src/group/at_rest.rs`）。
-MLS プロトコル層と同じ X-Wing (X25519+ML-KEM-768) 暗号スイートを再利用するため、
-*harvest-now-decrypt-later* 攻撃に対して MLS の通信と同等の量子耐性を持つ。
+DEK は X25519 + ML-KEM-1024（HKDF-SHA512 / AES-256-GCM、KEK の suite バイト `0x03`）で包む。
+PQ 多様化 Phase 3b より前の X-Wing（X25519 + ML-KEM-768）の鍵と KEK は、DB を開いたときに自動で移行する
+（DB 本体は再暗号化しない。下の表の「ML-KEM-1024 への移行」）。
 
 ```text
   passphrase (ユーザー入力)
     │  PBKDF2-HMAC-SHA512 (256 000 iters) + AES-256-GCM
     ▼
-  at-rest hybrid SK   (X25519 SK || ML-KEM-768 DK)   ← at-rest.key
-    │  X-Wing hpke_open
+  at-rest hybrid SK   (X25519 SK || ML-KEM-1024 DK)  ← at-rest.key
+    │  hpke_open (KEK suite 0x03)
     ▼
   DEK (256 bit, ランダム生成)                         ← in-memory
     │  PRAGMA key = "x'<hex>'"
@@ -352,7 +353,8 @@ MLS プロトコル層と同じ X-Wing (X25519+ML-KEM-768) 暗号スイートを
 | DB ファイル | SQLCipher 4 暗号化 sqlite (`mls-rs-provider-sqlite` の `sqlcipher-bundled` feature) | 256-bit DEK で AES-256-CBC + HMAC-SHA512 page 暗号化、ファイル permission `0o600`、`WAL` モード、`busy_timeout=5000` |
 | 鍵素材 (in-memory) | mls-rs の `ZeroizeOnDrop` で in-memory 自動消去 | アプリ境界の中間 `Vec<u8>` も `Zeroizing` でラップ。DEK / at-rest SK / passphrase いずれも `Zeroizing` で保持 |
 | At-rest 暗号化 (古典層) | SQLCipher 4 (AES-256-CBC + HMAC-SHA512) を 256-bit ランダム DEK で適用 | 署名鍵 (`mls:identity:sk`)、グループ木、KeyPackage 秘密鍵、PSK が同一暗号境界に入る |
-| At-rest 暗号化 (PQC 層) | X-Wing ハイブリッド KEM (X25519+ML-KEM-768) で DEK を encapsulate (`groups.db.kek`) | MLS プロトコル層と同じ `HybridCryptoProvider` を流用。古典/PQC のどちらかが破られても他方で守られる |
+| At-rest 暗号化 (PQC 層) | X25519 + ML-KEM-1024 のハイブリッド KEM で DEK を encapsulate (`groups.db.kek`、suite `0x03`) | MLS の `HybridCryptoProvider` の構成を流用（KEM は MLS suite `0xF103` と同じ）。古典/PQC のどちらかが破られても他方で守られる |
+| ML-KEM-1024 への移行 (Phase 3b) | v1 の `at-rest.key`（ML-KEM-768 の鍵 1 組）を開くと v2 に上げる: 新しい ML-KEM-1024 の鍵を乱数で作って封入用にし、768 の鍵は同じファイルに残す。続けてその DB の KEK を、**同じ DEK** のまま 1024 で封入し直す | `at-rest.key` は複数の DB で共有されうるので、768 の鍵を残して他の DB の旧 KEK も開けるようにし、各 DB は次に開いたときに移る。鍵ファイルの更新は鍵ファイルへの排他ロックの下で読み直してから行い、同時に開いた 2 プロセスが別々の新しい鍵を書く競合を防ぐ。新しい鍵を旧い鍵から導出しないのは、768 が破られたときに 1024 の鍵まで漏れないようにするため。KEK の置き換えは、新しい KEK が同じ DEK に開けることを確かめてからアトミックに行う。rekey の `.pending` があるときは移行しない。ロールバックカウンタの束縛はそのまま引き継ぐ。**v2 の鍵ファイルは Phase 3b より前のビルドでは読めない** |
 | at-rest 鍵ファイル (`at-rest.key`) | PBKDF2-HMAC-SHA512 (256 000 iters) → AES-256-GCM 封筒で hybrid SK を保管 | 42 B のヘッダ (magic / version / KDF params / salt / nonce) を AAD に含めるため、param 改竄も AEAD タグで検出。`0o600`、temp-then-rename でアトミック書込 |
 | KEK ファイル (`groups.db.kek`) | `HpkeCiphertext { kem_output, ciphertext }` を MLS-codec で serialise + 10 B ヘッダ | 改竄は HPKE AEAD タグで検出。HPKE `info = b"nkct-mls-at-rest-v1"` で他用途との domain separation |
 | パスフレーズ取得 | `NK_PASSPHRASE` 環境変数 or 対話入力 (`get_masked_passphrase`) | 既存の PEM 暗号化と同じ経路を再利用。空パスフレーズは `open_at_rest_storage` が拒否 |
@@ -378,6 +380,8 @@ MLS プロトコル層と同じ X-Wing (X25519+ML-KEM-768) 暗号スイートを
 - **`cargo audit` の transitive 警告**: `iroh` 依存ツリーに hickory-proto 等の
   既知警告があるが、これは Iroh アップストリームに追従が必要な範囲。
   プロジェクト直接依存には脆弱性なし。
+- **at-rest KEM は ML-KEM-1024 (Phase 3b)**: 下の AES-256 化の後、KEM も X25519 + ML-KEM-1024 にした
+  (§7.3「ML-KEM-1024 への移行」)。
 - **at-rest AEAD は AES-256-GCM (実装済み)**: 当初 at-rest 層は MLS と同じ
   `0xF101` (AES-128-GCM) を流用しており、KEM の外側で DEK を包む AEAD が Grover
   攻撃で実効 64-bit まで減衰する懸念があった。現在は at-rest 専用スイート

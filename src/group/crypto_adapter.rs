@@ -368,6 +368,18 @@ pub fn build_at_rest_suite() -> Option<HybridCipherSuiteProvider<HybridSuite>> {
     build_suite(MlsSuite::F101, AT_REST_AEAD_KDF_SUITE, AT_REST_AEAD_KDF_SUITE)
 }
 
+/// Private-use ID recorded for the **ML-KEM-1024** at-rest suite (PQ
+/// diversity Phase 3b): X25519 + ML-KEM-1024, HKDF-SHA512, AES-256-GCM.
+/// Internal-only like [`AT_REST_SUITE_ID`]; the KEK suite byte is `0x03`.
+pub const AT_REST_1024_SUITE_ID: u16 = 0xF104;
+
+/// Build the ML-KEM-1024 at-rest suite ([`AT_REST_1024_SUITE_ID`]). Its KEM
+/// is the `0xF103` MLS suite's (X25519 + ML-KEM-1024); the HPKE key schedule
+/// and AEAD are the at-rest ones (HKDF-SHA512 / AES-256-GCM).
+pub fn build_at_rest_suite_1024() -> Option<HybridCipherSuiteProvider<HybridSuite>> {
+    build_suite(MlsSuite::F103, AT_REST_AEAD_KDF_SUITE, AT_REST_AEAD_KDF_SUITE)
+}
+
 /// Build the legacy at-rest suite (AES-128-GCM / HKDF-SHA256), used only to
 /// open KEK files written before the AES-256 upgrade (KEK suite byte
 /// `0x01`). Identical construction to the MLS-facing `0xF101` suite.
