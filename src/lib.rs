@@ -11,6 +11,7 @@ pub mod error;
 pub mod key;
 #[cfg(feature = "experimental-hqc")]
 pub mod hqc;
+pub mod file_sig;
 pub mod id_migration;
 pub mod keybundle;
 pub mod network;

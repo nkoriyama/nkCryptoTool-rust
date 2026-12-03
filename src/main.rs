@@ -137,6 +137,24 @@ struct Args {
     #[arg(long)]
     signature: Option<String>,
 
+    /// Signature container for `--sign`. `2` (default) signs with the ML-DSA
+    /// key of `--mode`; `3` signs with the keyring's composite identity
+    /// (`gen-my-key --key-algo tri-id`, picked by `--keybundle-handle`, default
+    /// `me`), and every one of Ed25519, ML-DSA-87 and SLH-DSA must verify.
+    /// `--verify` reads the version from the signature file.
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(2..=3))]
+    sig_version: u8,
+
+    /// `--verify` of a v3 signature: the composite fingerprint (64 hex) of
+    /// the signer you trust. Or use `--signer <handle>` for a keyring contact.
+    #[arg(long)]
+    signer_fingerprint: Option<String>,
+
+    /// `--verify` of a v3 signature: a keyring contact whose pinned identity
+    /// is a composite one (added from a v2 KeyBundle or by accept-migration).
+    #[arg(long)]
+    signer: Option<String>,
+
     /// Run a P2P chat / file-transfer server and print a ticket; pair with a
     /// client's `--connect <ticket>`. Combine with `--chat` for chat.
     /// `--listen` is accepted as a deprecated alias.
@@ -729,8 +747,25 @@ async fn async_main() -> anyhow::Result<()> {
         );
     }
 
+    if args.sig_version != 2 && !args.sign {
+        anyhow::bail!("--sig-version applies to --sign only (--verify reads it from the file)");
+    }
+
     if args.keyring_cmd.is_some() {
         return run_keyring_command(&args);
+    }
+
+    // NKCS v3 (composite identity) needs no --mode: the keys come from the
+    // keyring (sign) or the signature file plus a pin (verify).
+    if args.sign && args.sig_version == 3 {
+        return run_sign_v3(&args);
+    }
+    if args.verify {
+        if let Some(sig_path) = args.signature.as_deref() {
+            if signature_file_version(sig_path) == Some(nkct::file_sig::VERSION) {
+                return run_verify_v3(&args, sig_path);
+            }
+        }
     }
 
     if args.prekey_cmd.is_some() {
@@ -2559,6 +2594,107 @@ fn resolve_authz_fp(
 /// encryption public key(s) under its ML-DSA-65 signature, then print the owner
 /// fingerprint senders pin out-of-band. Default-compiled (keybundle is a
 /// default module).
+/// The NKCS container version of a signature file, from its first six bytes.
+/// `None` when it cannot be read or is not NKCS; the v1/v2 path then reports
+/// the error as before.
+fn signature_file_version(path: &str) -> Option<u16> {
+    use std::io::Read as _;
+    let mut head = [0u8; 6];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    nkct::file_sig::container_version(&head)
+}
+
+fn single_input(args: &Args, op: &str) -> anyhow::Result<std::path::PathBuf> {
+    match args.input_files.as_slice() {
+        [one] => Ok(std::path::PathBuf::from(one)),
+        _ => anyhow::bail!("{op} takes exactly one input file"),
+    }
+}
+
+/// `--sign --sig-version 3`: sign with the keyring's composite identity.
+fn run_sign_v3(args: &Args) -> anyhow::Result<()> {
+    use nkct::keyring::{KeyringStore, TRI_ID_ALGO};
+    let input = single_input(args, "--sign")?;
+    let out = args
+        .signature
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--sign requires --signature <output file>"))?;
+    let identity = args.keybundle_handle.as_deref().unwrap_or("me");
+    let db = keyring_db_path(args.keyring_db.as_deref(), args.key_dir.as_deref());
+    let store =
+        KeyringStore::open(&db).map_err(|e| anyhow::anyhow!("open keyring {db:?}: {e}"))?;
+    if store.get_tri_public(identity).map_err(|e| anyhow::anyhow!("{e}"))?.is_none() {
+        anyhow::bail!(
+            "keyring {} has no composite identity {identity:?} — create one with:\n  \
+             nkct --keyring-cmd gen-my-key --key-algo {TRI_ID_ALGO} --keybundle-handle {identity}",
+            db.display()
+        );
+    }
+    // Hash first: a missing input fails before the passphrase prompt.
+    let digest = nkct::file_sig::digest_file(&input)?;
+    let pass = prompt_keyring_passphrase(identity)?;
+    let sk = store
+        .unlock_tri_identity(identity, &pass)
+        .map_err(|e| anyhow::anyhow!("{identity}:{TRI_ID_ALGO}: {e}"))?;
+    let sig = nkct::file_sig::sign(&sk, &digest)?;
+    nkct::utils::secure_write(out, &sig, args.force)
+        .map_err(|e| anyhow::anyhow!("write signature {out}: {e}"))?;
+    println!(
+        "Signed {} as {identity:?} (NKCS v3, composite {}) → {out}",
+        input.display(),
+        hex::encode(sk.public().fingerprint())
+    );
+    Ok(())
+}
+
+/// `--verify` of an NKCS v3 file: the signer must be the pinned composite
+/// identity, and all three component signatures must verify.
+fn run_verify_v3(args: &Args, sig_path: &str) -> anyhow::Result<()> {
+    use std::io::Read as _;
+    let input = single_input(args, "--verify")?;
+    let pin: [u8; 32] = match (args.signer_fingerprint.as_deref(), args.signer.as_deref()) {
+        (Some(hex), None) => parse_fingerprint_hex(hex)?,
+        (None, Some(handle)) => {
+            let db = keyring_db_path(args.keyring_db.as_deref(), args.key_dir.as_deref());
+            let store = nkct::keyring::KeyringStore::open(&db)
+                .map_err(|e| anyhow::anyhow!("open keyring {db:?}: {e}"))?;
+            let entry = store
+                .get(handle)
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .ok_or_else(|| anyhow::anyhow!("keyring has no contact {handle:?}"))?;
+            if nkct::keybundle::bundle_version(&entry.bundle).ok()
+                != Some(nkct::keybundle::BUNDLE_VERSION_TRI)
+            {
+                anyhow::bail!(
+                    "{handle:?} is pinned to an ML-DSA (v1) identity, which cannot make v3 \
+                     signatures — add their v2 KeyBundle, or accept their migration statement"
+                );
+            }
+            entry.fingerprint
+        }
+        (Some(_), Some(_)) => anyhow::bail!("give --signer-fingerprint or --signer, not both"),
+        (None, None) => anyhow::bail!(
+            "{sig_path} is an NKCS v3 signature: name the signer you trust with \
+             --signer-fingerprint <64-hex> or --signer <keyring contact>"
+        ),
+    };
+    // A v3 file is about 15 KB; read a bounded amount so a huge file named
+    // as the signature cannot exhaust memory.
+    let mut sig = Vec::new();
+    std::fs::File::open(sig_path)
+        .map_err(|e| anyhow::anyhow!("read {sig_path}: {e}"))?
+        .take(64 * 1024)
+        .read_to_end(&mut sig)
+        .map_err(|e| anyhow::anyhow!("read {sig_path}: {e}"))?;
+    let digest = nkct::file_sig::digest_file(&input)?;
+    let signer = nkct::file_sig::verify(&sig, &digest, &pin)?;
+    println!(
+        "Signature verified successfully (NKCS v3, composite {}).",
+        hex::encode(signer.fingerprint())
+    );
+    Ok(())
+}
+
 fn run_gen_keybundle(args: &Args, mode: CryptoMode) -> anyhow::Result<()> {
     use nkct::keybundle::{self, KEY_USAGE_ENC, KEY_USAGE_HYBRID};
 
