@@ -127,6 +127,26 @@ pub trait P2pEndpoint: Send + Sync {
         protocol: P2pProtocol,
     ) -> Result<Box<dyn P2pStream>, P2pError>;
 
+    /// Open a stream offering every protocol in `protocols` (preference
+    /// order) and return it with the one that was selected. Backends with
+    /// real ALPN negotiation offer them all at once and let the peer choose;
+    /// this default tries them one by one, which is enough for backends
+    /// without negotiation (the mock).
+    async fn connect_offering(
+        &self,
+        addr: &PeerAddr,
+        protocols: &[P2pProtocol],
+    ) -> Result<(Box<dyn P2pStream>, P2pProtocol), P2pError> {
+        let mut last = P2pError::Connect("no protocol offered".to_string());
+        for p in protocols {
+            match self.connect(addr, *p).await {
+                Ok(s) => return Ok((s, *p)),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     /// Wait for the next incoming connection. Returns a [`P2pPending`] whose
     /// per-peer setup has not run yet, so this call cannot be stalled by the
     /// peer; the caller runs [`P2pPending::establish`] off the accept loop to

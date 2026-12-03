@@ -126,7 +126,7 @@ confined shell と path-jail された scp を張るまでを 4 ステップで�
 3. **SHELL** — 許可コマンド (`uname -a`) は実行され、cmd-allow 外 (`cat /etc/shadow`) はサーバが拒否する。
 4. **SCP** — write jail 内への転送は成功し、jail 外のパスは拒否される。
 
-ペアリングは専用 ALPN `nkct/pairing/1`（緩和認証はこの ALPN 限定）。使い方は [USAGE.md §7](./USAGE.md)。
+ペアリングは専用 ALPN `nkct/pairing/2`（v4 ハンドシェイク。旧版の相手とは `nkct/pairing/1`。緩和認証はこの ALPN 限定）。使い方は [USAGE.md §7](./USAGE.md)。
 
 ## **デモ: keyring ワークフロー（copy-bundle → handle 宛て暗号化 → scp → 復号）**
 
