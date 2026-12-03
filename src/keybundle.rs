@@ -33,6 +33,14 @@ const KEYBIND_CTX: &[u8] = b"nkct-keybind-v1";
 /// `key_usage` discriminants (§5): the role of the bound `target_pubkey`.
 pub const KEY_USAGE_ENC: u8 = 0x01; // ML-KEM encryption key
 pub const KEY_USAGE_HYBRID: u8 = 0x02; // P-256 hybrid key
+/// HQC-192 encryption key, for the experimental `--mode multi` (strategy 4).
+/// Accepted by every build so a multi recipient's bundle still serves
+/// senders using hybrid; only `experimental-hqc` builds encrypt to it.
+pub const KEY_USAGE_HQC: u8 = 0x03;
+
+fn usage_known(u: u8) -> bool {
+    matches!(u, KEY_USAGE_ENC | KEY_USAGE_HYBRID | KEY_USAGE_HQC)
+}
 
 /// Errors from keybind / KeyBundle building, parsing, or verification.
 #[derive(thiserror::Error, Debug)]
@@ -125,7 +133,7 @@ pub fn sign_keybind(
     created_at: u64,
     expires_at: Option<u64>,
 ) -> BResult<Vec<u8>> {
-    if key_usage != KEY_USAGE_ENC && key_usage != KEY_USAGE_HYBRID {
+    if !usage_known(key_usage) {
         return Err(KeyBundleError::BadUsage(key_usage));
     }
     let blob = keybind_blob(owner_pk, key_usage, target_pk, handle, created_at, expires_at);
@@ -472,7 +480,7 @@ pub fn build_signed_tri(
     }
     let mut bound = Vec::with_capacity(keys.len());
     for (usage, target_pk, k_created, k_exp) in keys {
-        if *usage != KEY_USAGE_ENC && *usage != KEY_USAGE_HYBRID {
+        if !usage_known(*usage) {
             return Err(KeyBundleError::BadUsage(*usage));
         }
         if target_pk.len() > MAX_FIELD_LEN {
@@ -525,7 +533,7 @@ pub fn parse_and_verify_tri(bytes: &[u8], pinned_owner_fp: &[u8; 32]) -> BResult
     let mut keys = Vec::with_capacity(n);
     for _ in 0..n {
         let key_usage = read_u8(bytes, &mut off)?;
-        if key_usage != KEY_USAGE_ENC && key_usage != KEY_USAGE_HYBRID {
+        if !usage_known(key_usage) {
             return Err(KeyBundleError::BadUsage(key_usage));
         }
         let target_pk = read_lp(bytes, &mut off)?;

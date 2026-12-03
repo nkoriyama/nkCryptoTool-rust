@@ -491,7 +491,7 @@ impl CryptoStrategy for HybridStrategy {
     }
 }
 
-fn hybrid_v3_encrypt_chunk(
+pub(super) fn hybrid_v3_encrypt_chunk(
     aead_algo: &str,
     key: &[u8],
     nonce_prefix: &[u8],
@@ -520,7 +520,7 @@ fn hybrid_v3_encrypt_chunk(
     Ok(out)
 }
 
-fn hybrid_v3_decrypt_chunk(
+pub(super) fn hybrid_v3_decrypt_chunk(
     aead_algo: &str,
     key: &[u8],
     nonce_prefix: &[u8],

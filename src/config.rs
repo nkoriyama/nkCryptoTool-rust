@@ -38,6 +38,10 @@ pub enum CryptoMode {
     ECC,
     PQC,
     Hybrid,
+    /// P-256 + ML-KEM + HQC-192 file encryption (strategy 4). Experimental:
+    /// the format and key files may change when FIPS 207 is final.
+    #[cfg(feature = "experimental-hqc")]
+    Multi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -130,6 +134,8 @@ pub struct CryptoConfig {
     pub recipient_ecdh_pubkey: Option<String>,
     pub user_mlkem_privkey: Option<String>,
     pub user_ecdh_privkey: Option<String>,
+    /// `--mode multi`: the HQC-192 private key file.
+    pub user_hqc_privkey: Option<String>,
 
     // Recipient encryption keys taken from a verified NKKB KeyBundle
     // (`--recipient-keybundle`) instead of a raw pubkey file. Set by the CLI
@@ -138,6 +144,7 @@ pub struct CryptoConfig {
     // ever touches disk) and the `recipient_*_pubkey` path lookups are skipped.
     pub recipient_enc_key_bytes: Option<Vec<u8>>, // raw ML-KEM ek
     pub recipient_hybrid_key_bytes: Option<Vec<u8>>, // P-256 SubjectPublicKeyInfo DER
+    pub recipient_hqc_key_bytes: Option<Vec<u8>>,    // raw HQC-192 public key (`--mode multi`)
 
     // The user's own private key(s) taken from the keyring's my-identities
     // table (auto-match) instead of a key file. The value is the
@@ -337,11 +344,13 @@ impl Default for CryptoConfig {
             recipient_ecdh_pubkey: None,
             recipient_enc_key_bytes: None,
             recipient_hybrid_key_bytes: None,
+            recipient_hqc_key_bytes: None,
             user_enc_privkey_pem: None,
             user_hybrid_privkey_pem: None,
             signing_privkey_pem: None,
             user_mlkem_privkey: None,
             user_ecdh_privkey: None,
+            user_hqc_privkey: None,
             passphrase: None,
             use_tpm: false,
             digest_algo: "SHA3-512".to_string(),

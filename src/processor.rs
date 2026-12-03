@@ -42,6 +42,8 @@ impl CryptoProcessor {
             CryptoMode::ECC => Box::new(EccStrategy::new()),
             CryptoMode::PQC => Box::new(PqcStrategy::new()),
             CryptoMode::Hybrid => Box::new(HybridStrategy::new()),
+            #[cfg(feature = "experimental-hqc")]
+            CryptoMode::Multi => Box::new(crate::strategy::multi::MultiStrategy::new()),
         };
 
         Self {
@@ -319,7 +321,8 @@ impl CryptoProcessor {
         // *paths* are intentionally not populated — the strategy prefers the
         // injected bytes and never reads a pubkey file.
         let from_bundle = config.recipient_enc_key_bytes.is_some()
-            || config.recipient_hybrid_key_bytes.is_some();
+            || config.recipient_hybrid_key_bytes.is_some()
+            || config.recipient_hqc_key_bytes.is_some();
         if !from_bundle {
             if let Some(ref p) = config.recipient_pubkey {
                 key_paths.insert("recipient-pubkey".to_string(), p.clone());
@@ -347,6 +350,10 @@ impl CryptoProcessor {
         }
         if let Some(ref der) = config.recipient_hybrid_key_bytes {
             strategy.set_recipient_hybrid_key(der.clone());
+        }
+        #[cfg(feature = "experimental-hqc")]
+        if let Some(ref pk) = config.recipient_hqc_key_bytes {
+            strategy.set_recipient_hqc_key(pk.clone());
         }
 
         // All encryptions use the v3 chunked-AEAD format.
@@ -434,6 +441,9 @@ impl CryptoProcessor {
         }
         if let Some(ref p) = config.user_ecdh_privkey {
             key_paths.insert("user-ecdh-privkey".to_string(), p.clone());
+        }
+        if let Some(ref p) = config.user_hqc_privkey {
+            key_paths.insert("user-hqc-privkey".to_string(), p.clone());
         }
         key_paths.insert("kem-algo".to_string(), config.pqc_kem_algo.clone());
         key_paths.insert("dsa-algo".to_string(), config.pqc_dsa_algo.clone());
@@ -752,6 +762,19 @@ impl CryptoProcessor {
 
     pub fn generate_encryption_key_pair(&self, config: &CryptoConfig) -> Result<()> {
         let mut key_paths = HashMap::new();
+        #[cfg(feature = "experimental-hqc")]
+        if config.mode == CryptoMode::Multi {
+            // Its own file names, so experimental keys never overwrite (or
+            // get mistaken for) a Hybrid pair in the same --key-dir.
+            for part in ["mlkem", "ecdh", "hqc"] {
+                for side in ["public", "private"] {
+                    key_paths.insert(
+                        format!("{side}-{part}-key"),
+                        format!("{}/{side}_enc_multi_{part}.key", config.key_dir),
+                    );
+                }
+            }
+        }
         if config.mode == CryptoMode::Hybrid {
             key_paths.insert(
                 "public-mlkem-key".to_string(),

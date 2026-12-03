@@ -154,6 +154,41 @@ nkct --mode pqc --encrypt \
 - 期限切れの鍵は暗号化入口で拒否される。
 - AEAD 切替: `--aead-algo AES-256-GCM`（既定）/ `ChaCha20-Poly1305`。
 
+### 1.2 実験: `--mode multi`（P-256 + ML-KEM + HQC-192）
+
+格子暗号（ML-KEM）が将来破られても、ファイルの中身が守られるようにするモード。
+P-256・ML-KEM・HQC-192（符号ベース）の 3 つで鍵を共有し、**どれか 1 つでも破られずに
+残れば**復号できない（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) §3.3）。
+
+> **実験機能。互換性は約束しない。** HQC の標準（FIPS 207）はまだ確定していない。
+> 確定したら、鍵ファイルもこのモードの暗号文も作り直しになる。長期保管するファイルは、
+> 今までどおり hybrid でも暗号化しておくこと。
+
+`--features experimental-hqc` を付けてビルドしたバイナリでだけ使える。
+
+```bash
+# 受信者側: 3 種類の暗号化鍵を作り（multi 専用のファイル名なので hybrid の鍵とは別）、
+# 3 つを束ねた KeyBundle を出す
+nkct --mode multi --gen-enc-key --key-dir keys
+#   → keys/{public,private}_enc_multi_{ecdh,mlkem,hqc}.key
+nkct --mode multi --gen-keybundle --key-dir keys \
+    --signing-privkey keys/private_sign_pqc.key \
+    --keybundle-handle alice --keybundle-output alice.nkkb
+
+# 送信者側
+nkct --mode multi --encrypt --recipient-keybundle alice.nkkb \
+    --recipient-fingerprint <64-hex> --output-file secret.enc plain.txt
+
+# 受信者側（鍵は --key-dir の multi 鍵が既定）
+nkct --mode multi --decrypt --key-dir keys --output-file plain.txt secret.enc
+```
+
+- HQC の鍵はまだ keyring に入らない。束は `--signing-privkey` を付けて鍵ファイルから作る。
+  ペアリング（`--copy-bundle`）も multi の束はまだ運ばない。
+- multi の束は hybrid の送信者にもそのまま使える（ML-KEM と P-256 の鍵を使い、HQC の鍵は
+  読み飛ばす）。これは以前のリリースの nkct でも同じ。
+- 鍵ファイルの OID は `hqc-kem` crate の仮の値（`2.16.840.1.101.3.4.4.5`）で、正式な OID ではない。
+
 ---
 
 ## 2. 復号 — 受け取ったファイルを開く

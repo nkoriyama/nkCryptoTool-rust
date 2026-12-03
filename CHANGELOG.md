@@ -18,6 +18,13 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **実験: `--mode multi`（P-256 + ML-KEM + HQC-192 のファイル暗号化、strategy 4）**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) §3.3）。
+  feature `experimental-hqc` を付けたビルドだけで使える。3 つの KEM の共有秘密をまとめて鍵を導出し、
+  KDF の salt をヘッダ全体の SHA3-256 にして、すべての暗号文を鍵導出に結び付けた。どれか 1 つの方式が
+  破られずに残れば、中身は守られる。KeyBundle に HQC 鍵の usage `0x03` を足した（feature なしのビルドも
+  読めるので、multi の束は hybrid の送信者にも使える）。HQC は `hqc-kem` 0.1.0-rc.0 の純 Rust 実装で、
+  鍵ファイルの OID は仮の値。FIPS 207 の確定時に、鍵も暗号文も作り直しになる（互換性は約束しない）。
+  使い方は [USAGE §1.2](./USAGE.md)。
 - **3 鍵の複合 ID を keyring で作れるようにした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 2 段目）。
   `--keyring-cmd gen-my-key --key-algo tri-id` で Ed25519・ML-DSA-87・SLH-DSA-SHA2-128s の鍵を生成し、
   1 回のトランザクションで keyring に入れる。鍵ファイルは書き出さない。`list-my-keys` は 3 行の下に複合 ID の

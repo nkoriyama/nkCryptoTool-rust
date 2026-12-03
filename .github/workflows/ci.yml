@@ -120,12 +120,12 @@ jobs:
       - name: cargo clippy (release-blocking)
         run: |
           cargo clippy --all-targets --no-default-features \
-            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer"
+            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc"
 
       - name: cargo test (gui_test + integration, vendored openssl)
         run: |
           cargo test --no-default-features \
-            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer"
+            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc"
 
       # Run #[ignore]'d tests (notably src/network/iroh.rs internal tests
       # using a tight 2s handshake_timeout that is flaky on slow CI runners).
@@ -135,7 +135,7 @@ jobs:
         continue-on-error: true  # F4-X13 explicit allowance
         run: |
           cargo test --no-default-features \
-            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer" \
+            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc" \
             --lib -- --ignored
 
   # Windows: build (release-blocking) + clippy/test (advisory during rollout).
@@ -333,12 +333,12 @@ jobs:
         run: cargo build --no-default-features --features backend-rustcrypto
 
       - name: cargo clippy
-        run: cargo clippy --no-default-features --features "testing backend-rustcrypto"
+        run: cargo clippy --no-default-features --features "testing backend-rustcrypto experimental-hqc"
 
       # The interesting half: the P2P shell and scp suites exercise portable-pty
       # and the /proc/self/fd confinement re-check on a real arm64 kernel.
       - name: cargo test
-        run: cargo test --no-default-features --features "testing backend-rustcrypto"
+        run: cargo test --no-default-features --features "testing backend-rustcrypto experimental-hqc"
 
   # Release-blocking: a RUSTSEC advisory against a dependency fails the run.
   #
