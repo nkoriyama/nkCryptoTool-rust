@@ -62,6 +62,17 @@ fn handshake_ctx(config: &CryptoConfig) -> &'static [u8] {
     if config.handshake_v4 { HANDSHAKE_CTX_IROH_V4 } else { HANDSHAKE_CTX_IROH }
 }
 
+/// The ephemeral ECDH curve of the classical half and its SPKI DER length:
+/// P-384 under v4 (CNSA 1.0's curve; NSA's 2026-12 advisory lists curves
+/// other than P-384/P-521 as not approved), P-256 under v3 as before.
+fn handshake_ecdh(config: &CryptoConfig) -> (&'static str, usize) {
+    if config.handshake_v4 {
+        ("secp384r1", backend::P384_SPKI_DER_LEN)
+    } else {
+        ("prime256v1", backend::P256_SPKI_DER_LEN)
+    }
+}
+
 fn handshake_kdf_info(config: &CryptoConfig) -> &'static str {
     if config.handshake_v4 { HANDSHAKE_KDF_INFO_V4 } else { HANDSHAKE_KDF_INFO_V3 }
 }
@@ -1055,7 +1066,7 @@ impl NetworkProcessor {
             tb.append_raw(local_peer_id.as_bytes()); // #2 server id
 
             let client_ecc_pub = CommonProcessor::read_vec(&mut reader).await?;
-            ensure_field_len("#3 initiator P-256", client_ecc_pub.len(), Some(backend::P256_SPKI_DER_LEN))?;
+            ensure_field_len("#3 initiator ECDH", client_ecc_pub.len(), Some(handshake_ecdh(config).1))?;
             let client_kem_pub = CommonProcessor::read_vec(&mut reader).await?;
             ensure_field_len("#4 initiator ML-KEM ek", client_kem_pub.len(), backend::mlkem_ek_len(&config.pqc_kem_algo))?;
 
@@ -1224,10 +1235,11 @@ impl NetworkProcessor {
             }
 
             let kem_algo = config.pqc_kem_algo.clone();
+            let (ecdh_curve, _) = handshake_ecdh(config);
             let client_ecc_pub_clone = client_ecc_pub.clone();
             let client_kem_pub_clone = client_kem_pub.clone();
             let (server_ecc_pub, ss_ecc, kem_ss, kem_ct) = tokio::task::spawn_blocking(move || {
-                let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair("prime256v1")?;
+                let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair(ecdh_curve)?;
                 let ss_ecc = backend::ecc_dh(&ecc_priv, &client_ecc_pub_clone, None)?;
                 let (k_ss, k_ct) = backend::pqc_encap(&kem_algo, &client_kem_pub_clone)?;
                 Ok::<(Vec<u8>, Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>, Vec<u8>), CryptoError>((
@@ -1674,10 +1686,11 @@ impl NetworkProcessor {
                     tb.append_raw(remote_peer_id.as_bytes()); // #2 server id
 
                     let kem_algo = config.pqc_kem_algo.clone();
+                    let (ecdh_curve, _) = handshake_ecdh(&config);
                     let (client_ecc_priv, client_ecc_pub, client_kem_priv, client_kem_pub) = {
                         let kem_algo_clone = kem_algo.clone();
                         tokio::task::spawn_blocking(move || {
-                            let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair("prime256v1")?;
+                            let (ecc_priv, ecc_pub) = backend::generate_ecc_key_pair(ecdh_curve)?;
                             let (kem_priv, kem_pub, _) = backend::pqc_keygen_kem(&kem_algo_clone)?;
                             Ok::<(Zeroizing<Vec<u8>>, Vec<u8>, Zeroizing<Vec<u8>>, Vec<u8>), CryptoError>((
                                 ecc_priv, ecc_pub, kem_priv, kem_pub,
@@ -1770,7 +1783,7 @@ impl NetworkProcessor {
                     }
 
                     let server_ecc_pub = CommonProcessor::read_vec(&mut reader).await?;
-                    ensure_field_len("#8 responder P-256", server_ecc_pub.len(), Some(backend::P256_SPKI_DER_LEN))?;
+                    ensure_field_len("#8 responder ECDH", server_ecc_pub.len(), Some(handshake_ecdh(&config).1))?;
                     let kem_ct = CommonProcessor::read_vec(&mut reader).await?;
                     ensure_field_len("#9 ML-KEM ct", kem_ct.len(), backend::mlkem_ct_len(&config.pqc_kem_algo))?;
                     let mut server_auth_flag = [0u8; 1];
@@ -2539,6 +2552,26 @@ mod tests {
         assert_eq!(mock_handshake_versions(false, false, false).await, (true, true));
         let (client_ok, server_ok) = mock_handshake_versions(false, true, false).await;
         assert!(!client_ok && !server_ok, "a v4-only server accepted a v3 handshake");
+    }
+
+    /// v4's classical half is P-384 on both backends: the SPKI length the
+    /// handshake checks is right, ECDH agrees, and a P-256/P-384 mix fails.
+    #[test]
+    fn v4_ecdh_is_p384() {
+        let mut c = CryptoConfig::default();
+        assert_eq!(handshake_ecdh(&c), ("prime256v1", backend::P256_SPKI_DER_LEN));
+        c.handshake_v4 = true;
+        let (curve, len) = handshake_ecdh(&c);
+        assert_eq!(curve, "secp384r1");
+        let (a_priv, a_pub) = backend::generate_ecc_key_pair(curve).unwrap();
+        let (b_priv, b_pub) = backend::generate_ecc_key_pair(curve).unwrap();
+        assert_eq!((a_pub.len(), b_pub.len()), (len, len));
+        let ab = backend::ecc_dh(&a_priv, &b_pub, None).unwrap();
+        assert_eq!(ab.len(), 48);
+        assert_eq!(*ab, *backend::ecc_dh(&b_priv, &a_pub, None).unwrap());
+        let (p_priv, p_pub) = backend::generate_ecc_key_pair("prime256v1").unwrap();
+        assert!(backend::ecc_dh(&a_priv, &p_pub, None).is_err());
+        assert!(backend::ecc_dh(&p_priv, &a_pub, None).is_err());
     }
 
     #[test]

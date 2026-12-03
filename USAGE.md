@@ -320,8 +320,8 @@ nkct --verify --signature doc.sig --signer alice doc.txt     # keyring の連絡
 ポート開放なしで、相互 ML-DSA 認証の上に PTY シェルを張る（iroh トランスポート）。
 サーバ・クライアント双方が相手を pin する default-deny。
 
-> **ハンドシェイク v4（ML-KEM-1024）**: chat・ファイル転送・shell・forward・scp・ペアリングの P2P 接続は、
-> 双方がこのリリース以降なら、鍵交換に ML-KEM-1024（CNSA 2.0 の水準）を使う v4 ハンドシェイクで
+> **ハンドシェイク v4（P-384 + ML-KEM-1024）**: chat・ファイル転送・shell・forward・scp・ペアリングの P2P 接続は、
+> 双方がこのリリース以降なら、鍵交換に P-384 と ML-KEM-1024（CNSA 1.0 / 2.0 の水準）を使う v4 ハンドシェイクで
 > つながる（ALPN `nkct/shell/3` など）。相手が古いときは自動で v3（ML-KEM-768、または `--kem-algo`）に戻る。
 > 接続時に `[nkct] handshake v4 (…)` / `v3 (legacy peer)` と表示される。
 > 古い相手を受け付けない・古い相手に戻らないようにするには、両側で `--no-legacy-handshake` を付ける。

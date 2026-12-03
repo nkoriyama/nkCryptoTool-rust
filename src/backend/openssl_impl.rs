@@ -988,6 +988,7 @@ pub fn generate_ecc_key_pair(curve_name: &str) -> Result<(Zeroizing<Vec<u8>>, Ve
     {
         let nid = match curve_name {
             "prime256v1" => Nid::X9_62_PRIME256V1,
+            "secp384r1" => Nid::SECP384R1,
             _ => {
                 return Err(CryptoError::Parameter(format!(
                     "Unsupported curve: {}",

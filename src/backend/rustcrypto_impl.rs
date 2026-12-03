@@ -187,6 +187,19 @@ pub fn generate_ecc_key_pair(curve_name: &str) -> Result<(Zeroizing<Vec<u8>>, Ve
     #[cfg(feature = "backend-rustcrypto")]
     {
         use rc_internal::*;
+        if curve_name == "secp384r1" {
+            let sk = <p384::SecretKey as p384::elliptic_curve::Generate>::try_generate()
+                .map_err(|e| CryptoError::OpenSSL(format!("P-384 key generation: {e}")))?;
+            let priv_der = sk.to_pkcs8_der().map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            let pub_der = sk
+                .public_key()
+                .to_public_key_der()
+                .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            return Ok((
+                Zeroizing::new(priv_der.to_bytes().to_vec()),
+                pub_der.as_bytes().to_vec(),
+            ));
+        }
         if curve_name != "prime256v1" {
             return Err(CryptoError::Parameter(format!(
                 "Unsupported curve: {}",
@@ -227,6 +240,15 @@ pub fn ecc_dh(
     #[cfg(feature = "backend-rustcrypto")]
     {
         use rc_internal::*;
+        // P-384 when both keys are P-384 (the curve is in each key's DER);
+        // otherwise P-256, as before. A mixed pair fails to parse below.
+        if let (Ok(sk), Ok(pk)) = (
+            p384::SecretKey::from_pkcs8_der(my_priv_der),
+            p384::PublicKey::from_public_key_der(peer_pub_der),
+        ) {
+            let ss = p384::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
+            return Ok(Zeroizing::new(ss.raw_secret_bytes().to_vec()));
+        }
         let sk = SecretKey::from_pkcs8_der(my_priv_der)
             .or_else(|_| SecretKey::from_sec1_der(my_priv_der))
             .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;

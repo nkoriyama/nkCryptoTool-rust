@@ -153,6 +153,9 @@ uniffi = { version = "0.32", optional = true, features = ["cli", "tokio"] }
 # RustCrypto ecosystem
 aes-gcm = { version = "0.11", optional = true, features = ["zeroize"] }
 p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pem", "pkcs8", "getrandom"], optional = true }
+# P-384 ECDH for the classical half of the v4 P2P handshake (CNSA 1.0's
+# curve; 256-bit curves are not CNSA-approved). ECDH only.
+p384 = { version = "0.14", features = ["ecdh", "pkcs8", "getrandom"], optional = true }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 # Pure-Rust classical primitives for the OpenSSL-free MLS cipher suite
@@ -237,6 +240,7 @@ backend-openssl-vendored = ["backend-openssl", "openssl/vendored", "openssl-src"
 backend-rustcrypto = [
     "aes-gcm",
     "p256",
+    "p384",
 ]
 
 # MLS group chat (P1: non-PQC base passthrough). P1.5 adds PQC adapter.

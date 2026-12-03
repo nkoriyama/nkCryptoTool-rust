@@ -20,7 +20,8 @@ All notable changes to this project will be documented in this file.
 
 - **P2P ハンドシェイク v4: 鍵交換を ML-KEM-1024 にした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 1 の 5 段目の前半）。
   chat・file・shell・fwd・scp・pairing の各 ALPN に v4 版（`nkct/chat/3`・`nkct/file/4`・`nkct/shell/3`・`nkct/fwd/3`・`nkct/scp/4`・
-  `nkct/pairing/2`）を足した。v4 はエフェメラル ML-KEM を `--kem-algo` によらず ML-KEM-1024 にし、署名コンテキストと
+  `nkct/pairing/2`）を足した。v4 はエフェメラル ML-KEM を `--kem-algo` によらず ML-KEM-1024 にし、古典側の ECDH を
+  P-256 から P-384 にし（CNSA 1.0 の曲線。NSA の勧告は P-384/P-521 以外の楕円曲線を非承認として棚卸しの対象に挙げる）、署名コンテキストと
   KDF のラベルも分けたので、v3 と v4 の署名や鍵が混ざることはない。クライアントは v4 と v3 の両方を提示し、
   サーバ（v4 を優先）が選ぶ。新しい者同士は v4、片方が旧版なら v3 で、旧版とも引き続きつながる。
   `--no-legacy-handshake` で v4 だけにできる（サーバは v3 を拒否し、クライアントは v3 を提示しない）。
