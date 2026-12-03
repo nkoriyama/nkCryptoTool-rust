@@ -78,7 +78,6 @@ pub mod rc_kdf;
 pub mod rc_signer;
 pub mod rc_suite;
 
-use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
 use mls_rs::CipherSuite;
 use mls_rs_core::crypto::{
@@ -91,7 +90,7 @@ use mls_rs_crypto_hpke::kem_combiner::xwing::{CombinedKem, XWingSharedSecretHash
 use mls_rs_crypto_traits::KemId;
 
 use self::hash_adapter::{Sha256Hasher, Shake256Vlh};
-use self::ml_kem_768::MlKem768Kem;
+use self::ml_kem_768::MlKemKem;
 use self::rc_aead::RcAead;
 use self::rc_dh::RcEcdh;
 use self::rc_kdf::RcKdf;
@@ -112,6 +111,106 @@ pub const HYBRID_SUITE_ID: u16 = 0xF101;
 /// not need a `CryptoProvider`. Recorded here for documentation and for
 /// the KEK suite byte `0x02`.
 pub const AT_REST_SUITE_ID: u16 = 0xF102;
+
+/// Private-use cipher suite ID of the **CNSA 2.0-level** MLS suite (PQ
+/// diversity Phase 3a): X25519 + ML-KEM-1024 (same X-Wing-style combiner as
+/// `0xF101`), HKDF-SHA256 + AES-256-GCM, and Ed25519 ‖ ML-DSA-87
+/// signatures. New MLS storage uses it; storage created before it keeps
+/// `0xF101` (MLS cannot change a group's suite, so moving means new groups).
+pub const SUITE_F103_ID: u16 = 0xF103;
+
+/// The MLS cipher suites this provider serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlsSuite {
+    /// `0xF101`: X25519 + ML-KEM-768, AES-128-GCM, Ed25519 ‖ ML-DSA-65.
+    F101,
+    /// `0xF103`: X25519 + ML-KEM-1024, HKDF-SHA256 + AES-256-GCM,
+    /// Ed25519 ‖ ML-DSA-87.
+    F103,
+}
+
+impl MlsSuite {
+    pub fn id(self) -> u16 {
+        match self {
+            Self::F101 => HYBRID_SUITE_ID,
+            Self::F103 => SUITE_F103_ID,
+        }
+    }
+
+    pub fn cipher_suite(self) -> CipherSuite {
+        CipherSuite::from(self.id())
+    }
+
+    pub fn from_cipher_suite(cs: CipherSuite) -> Option<Self> {
+        match u16::from(cs) {
+            HYBRID_SUITE_ID => Some(Self::F101),
+            SUITE_F103_ID => Some(Self::F103),
+            _ => None,
+        }
+    }
+
+    fn kem(self) -> MlKemKem {
+        match self {
+            Self::F101 => MlKemKem::MlKem768,
+            Self::F103 => MlKemKem::MlKem1024,
+        }
+    }
+
+    fn dsa(self) -> MlDsaLevel {
+        match self {
+            Self::F101 => MlDsaLevel::MlDsa65,
+            Self::F103 => MlDsaLevel::MlDsa87,
+        }
+    }
+
+    /// Where the AEAD comes from. The KDF stays HKDF-SHA256 for every MLS
+    /// suite: mls-rs sizes the group id by the KDF output and `GroupId` is
+    /// 32 bytes across storage and the wire. HKDF-SHA256 keeps 256-bit key
+    /// material; the AEAD key is what AES-256 widens.
+    fn aead_suite(self) -> CipherSuite {
+        match self {
+            Self::F101 => PARAM_SOURCE_SUITE,
+            Self::F103 => CipherSuite::CURVE448_AES256,
+        }
+    }
+}
+
+/// The ML-DSA parameter set inside a hybrid signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MlDsaLevel {
+    MlDsa65,
+    MlDsa87,
+}
+
+/// Run `$body` with `$m` bound to the fips204 module of the level.
+macro_rules! with_dsa {
+    ($lvl:expr, $m:ident => $body:expr) => {
+        match $lvl {
+            MlDsaLevel::MlDsa65 => {
+                use fips204::ml_dsa_65 as $m;
+                $body
+            }
+            MlDsaLevel::MlDsa87 => {
+                use fips204::ml_dsa_87 as $m;
+                $body
+            }
+        }
+    };
+}
+
+impl MlDsaLevel {
+    /// (secret key, public key, signature) lengths.
+    fn sizes(self) -> (usize, usize, usize) {
+        with_dsa!(self, m => (m::SK_LEN, m::PK_LEN, m::SIG_LEN))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::MlDsa65 => "ml-dsa-65",
+            Self::MlDsa87 => "ml-dsa-87",
+        }
+    }
+}
 
 /// Base classical suite used as the *parameter source* for the hybrid
 /// suite's KDF/AEAD/X25519 halves. We never expose this suite to MLS;
@@ -146,9 +245,13 @@ const ED25519_PK_LEN: usize = 32;
 /// Ed25519 signature length.
 const ED25519_SIG_LEN: usize = 64;
 
-const HYBRID_SK_LEN: usize = ED25519_SK_LEN + ml_dsa_65::SK_LEN;
-const HYBRID_PK_LEN: usize = ED25519_PK_LEN + ml_dsa_65::PK_LEN;
-const HYBRID_SIG_LEN: usize = ED25519_SIG_LEN + ml_dsa_65::SIG_LEN;
+/// `0xF101` hybrid lengths (Ed25519 ‖ ML-DSA-65), pinned by tests.
+#[cfg(test)]
+const HYBRID_SK_LEN: usize = ED25519_SK_LEN + fips204::ml_dsa_65::SK_LEN;
+#[cfg(test)]
+const HYBRID_PK_LEN: usize = ED25519_PK_LEN + fips204::ml_dsa_65::PK_LEN;
+#[cfg(test)]
+const HYBRID_SIG_LEN: usize = ED25519_SIG_LEN + fips204::ml_dsa_65::SIG_LEN;
 
 // -----------------------------------------------------------------------------
 // Type aliases for the composed hybrid cipher suite.
@@ -158,7 +261,7 @@ const HYBRID_SIG_LEN: usize = ED25519_SIG_LEN + ml_dsa_65::SIG_LEN;
 /// ML-KEM-768 via the X-Wing shared-secret combiner.
 pub type HybridKem = CombinedKem<
     DhKem<RcEcdh, RcKdf>,
-    MlKem768Kem,
+    MlKemKem,
     Sha256Hasher,
     Shake256Vlh,
     XWingSharedSecretHashInput,
@@ -188,35 +291,33 @@ impl HybridCryptoProvider {
     pub fn new() -> Self {
         Self
     }
-
-    /// Builds a fresh hybrid cipher suite provider. Factored out so
-    /// tests can call it directly and so `cipher_suite_provider()` and
-    /// `supported_cipher_suites()` agree on a single construction path.
-    ///
-    /// Returns `None` only if the underlying OpenSSL provider is unable
-    /// to build a `CURVE25519_AES128` provider (the parameter source).
-    /// In practice this is reachable only on builds where libssl was
-    /// compiled without X25519, which is exceedingly rare.
-    fn build_hybrid_suite() -> Option<HybridCipherSuiteProvider<HybridSuite>> {
-        // The MLS-facing hybrid suite uses the `CURVE25519_AES128`
-        // parameters (HKDF-SHA256 key schedule + AES-128-GCM) for the HPKE
-        // half. Interop with peers fixes this choice.
-        build_hybrid_suite_with(PARAM_SOURCE_SUITE)
-    }
 }
 
-/// Build a hybrid (X-Wing) cipher suite provider whose HPKE key schedule
-/// KDF and AEAD are taken from `aead_kdf_suite`, while the KEM and the
-/// inner Hash/EcSigner stay on the `CURVE25519_AES128` parameters.
+/// The suite whose hybrid signature public key has length `len`
+/// (Ed25519 ‖ ML-DSA-65 is 1,984 B, Ed25519 ‖ ML-DSA-87 is 2,624 B). Used
+/// where a member's credential is verified without the group's suite at
+/// hand; the lengths are distinct, so the key names its own suite.
+pub fn suite_for_signature_key(len: usize) -> Option<MlsSuite> {
+    [MlsSuite::F101, MlsSuite::F103]
+        .into_iter()
+        .find(|s| ED25519_PK_LEN + s.dsa().sizes().1 == len)
+}
+
+/// Build a hybrid (X-Wing-style) cipher suite provider for `suite` whose
+/// key-schedule KDF comes from `kdf_suite` and AEAD from `aead_suite`, while
+/// the inner Hash/EcSigner stay on the `CURVE25519_AES128` parameters. The
+/// ML-KEM level and the ML-DSA level of the signatures come from `suite`.
 ///
-/// The X-Wing KEM (X25519 + ML-KEM-768, with a SHA-256 DhKem KDF) is held
-/// **identical** across every `aead_kdf_suite` so the generated keypairs
+/// For a given `suite` the KEM (X25519 + ML-KEM, with a SHA-256 DhKem KDF)
+/// is held **identical** across every KDF/AEAD choice so the generated keypairs
 /// are interchangeable — only the HPKE seal/open crypto differs. This lets
 /// the at-rest layer wrap its DEK under AES-256-GCM (see
 /// [`build_at_rest_suite`]) while the MLS protocol keeps AES-128-GCM, both
 /// using the same `at-rest.key` keypair format.
-fn build_hybrid_suite_with(
-    aead_kdf_suite: CipherSuite,
+fn build_suite(
+    suite: MlsSuite,
+    kdf_suite: CipherSuite,
+    aead_suite: CipherSuite,
 ) -> Option<HybridCipherSuiteProvider<HybridSuite>> {
     let kem_kdf = RcKdf::new(PARAM_SOURCE_SUITE)?;
     let ecdh = RcEcdh::new();
@@ -230,11 +331,11 @@ fn build_hybrid_suite_with(
     // X-Wing combiner: the IETF draft's recommended shared-secret
     // mixing for X25519 + ML-KEM-768. See
     // draft-connolly-cfrg-xwing-kem-01.
-    let hybrid_kem = CombinedKem::new_xwing(x25519, MlKem768Kem, Sha256Hasher, Shake256Vlh);
+    let hybrid_kem = CombinedKem::new_xwing(x25519, suite.kem(), Sha256Hasher, Shake256Vlh);
 
-    // HPKE key-schedule KDF + AEAD come from `aead_kdf_suite`.
-    let kdf = RcKdf::new(aead_kdf_suite)?;
-    let aead = RcAead::new(aead_kdf_suite)?;
+    // HPKE key-schedule KDF and AEAD.
+    let kdf = RcKdf::new(kdf_suite)?;
+    let aead = RcAead::new(aead_suite)?;
 
     // RustCryptoSuite::new (like the OpenSSL provider it replaces) builds an
     // inner Hash (SHA-256/512) and an Ed25519 signer from the passed
@@ -246,7 +347,12 @@ fn build_hybrid_suite_with(
     // back to `0xF101` so mls-rs serialises the right suite into
     // KeyPackages / GroupContext.
     let inner = RustCryptoSuite::new(PARAM_SOURCE_SUITE, hybrid_kem, kdf, aead)?;
-    Some(HybridCipherSuiteProvider::new(inner))
+    Some(HybridCipherSuiteProvider::new_for(inner, suite))
+}
+
+/// Build the MLS-facing provider of `suite`.
+pub fn build_mls_suite(suite: MlsSuite) -> Option<HybridCipherSuiteProvider<HybridSuite>> {
+    build_suite(suite, PARAM_SOURCE_SUITE, suite.aead_suite())
 }
 
 /// Build the **at-rest** hybrid suite: X-Wing KEM with an HKDF-SHA512 HPKE
@@ -259,14 +365,14 @@ fn build_hybrid_suite_with(
 /// genuinely PQ-safe end to end. The KEM is identical to the `0xF101`
 /// suite, so existing `at-rest.key` keypairs keep working.
 pub fn build_at_rest_suite() -> Option<HybridCipherSuiteProvider<HybridSuite>> {
-    build_hybrid_suite_with(AT_REST_AEAD_KDF_SUITE)
+    build_suite(MlsSuite::F101, AT_REST_AEAD_KDF_SUITE, AT_REST_AEAD_KDF_SUITE)
 }
 
 /// Build the legacy at-rest suite (AES-128-GCM / HKDF-SHA256), used only to
 /// open KEK files written before the AES-256 upgrade (KEK suite byte
 /// `0x01`). Identical construction to the MLS-facing `0xF101` suite.
 pub fn build_at_rest_suite_legacy() -> Option<HybridCipherSuiteProvider<HybridSuite>> {
-    build_hybrid_suite_with(PARAM_SOURCE_SUITE)
+    build_suite(MlsSuite::F101, PARAM_SOURCE_SUITE, PARAM_SOURCE_SUITE)
 }
 
 impl CryptoProvider for HybridCryptoProvider {
@@ -276,22 +382,18 @@ impl CryptoProvider for HybridCryptoProvider {
         // We expose only the hybrid suite. Classical-only peers cannot
         // talk to us; that is by design — the whole point of P1.5 is
         // PQC-mandatory group chat.
-        if Self::build_hybrid_suite().is_some() {
-            vec![hybrid_cipher_suite()]
-        } else {
-            Vec::new()
-        }
+        [MlsSuite::F103, MlsSuite::F101]
+            .into_iter()
+            .filter(|s| build_mls_suite(*s).is_some())
+            .map(MlsSuite::cipher_suite)
+            .collect()
     }
 
     fn cipher_suite_provider(
         &self,
         cipher_suite: CipherSuite,
     ) -> Option<Self::CipherSuiteProvider> {
-        if cipher_suite == hybrid_cipher_suite() {
-            Self::build_hybrid_suite()
-        } else {
-            None
-        }
+        MlsSuite::from_cipher_suite(cipher_suite).and_then(build_mls_suite)
     }
 }
 
@@ -313,6 +415,7 @@ impl CryptoProvider for HybridCryptoProvider {
 #[derive(Clone)]
 pub struct HybridCipherSuiteProvider<B> {
     inner: B,
+    suite: MlsSuite,
 }
 
 impl<B> HybridCipherSuiteProvider<B>
@@ -320,8 +423,24 @@ where
     B: CipherSuiteProvider + Send + Sync,
     B::Error: Send + Sync,
 {
+    /// The `0xF101` wrapper (Ed25519 ‖ ML-DSA-65).
     pub fn new(inner: B) -> Self {
-        Self { inner }
+        Self::new_for(inner, MlsSuite::F101)
+    }
+
+    /// The wrapper for `suite`, which fixes the reported suite id and the
+    /// ML-DSA parameter set of the signatures.
+    pub fn new_for(inner: B, suite: MlsSuite) -> Self {
+        Self { inner, suite }
+    }
+
+    fn dsa(&self) -> MlDsaLevel {
+        self.suite.dsa()
+    }
+
+    fn lens(&self) -> (usize, usize, usize) {
+        let (sk, pk, sig) = self.dsa().sizes();
+        (ED25519_SK_LEN + sk, ED25519_PK_LEN + pk, ED25519_SIG_LEN + sig)
     }
 
     /// Access the wrapped provider. Used by tests; not part of the
@@ -342,11 +461,11 @@ where
     type HpkeContextR = B::HpkeContextR;
 
     fn cipher_suite(&self) -> CipherSuite {
-        // We *always* report the hybrid ID, regardless of what the
-        // inner provider was constructed against. mls-rs serialises
-        // this into KeyPackages and the GroupContext, so peers see
-        // 0xF101 and know to wire up a hybrid provider on their end.
-        hybrid_cipher_suite()
+        // We *always* report the wrapper's suite ID, regardless of what
+        // the inner provider was constructed against. mls-rs serialises
+        // this into KeyPackages and the GroupContext, so peers know which
+        // hybrid provider to wire up on their end.
+        self.suite.cipher_suite()
     }
 
     // ----- pass-through: hash / mac ---------------------------------
@@ -541,17 +660,20 @@ where
             )));
         }
 
-        // ML-DSA-65 portion via `fips204` (pure-Rust FIPS-204 impl).
-        let (mldsa_pk, mldsa_sk) = ml_dsa_65::try_keygen()
-            .map_err(|e| HybridSuiteError::Pqc(format!("ml-dsa-65 keygen: {e}")))?;
-        let mldsa_sk_bytes = mldsa_sk.into_bytes();
-        let mldsa_pk_bytes = mldsa_pk.into_bytes();
+        // ML-DSA portion (level per suite) via `fips204` (pure Rust).
+        let dsa = self.dsa();
+        let (mldsa_sk_bytes, mldsa_pk_bytes) = with_dsa!(dsa, m => {
+            let (pk, sk) = m::try_keygen()
+                .map_err(|e| HybridSuiteError::Pqc(format!("{} keygen: {e}", dsa.name())))?;
+            (sk.into_bytes().to_vec(), pk.into_bytes().to_vec())
+        });
 
-        let mut sk = Vec::with_capacity(HYBRID_SK_LEN);
+        let (sk_len, pk_len, _) = self.lens();
+        let mut sk = Vec::with_capacity(sk_len);
         sk.extend_from_slice(ed_sk_bytes);
         sk.extend_from_slice(&mldsa_sk_bytes);
 
-        let mut pk = Vec::with_capacity(HYBRID_PK_LEN);
+        let mut pk = Vec::with_capacity(pk_len);
         pk.extend_from_slice(ed_pk_bytes);
         pk.extend_from_slice(&mldsa_pk_bytes);
 
@@ -562,12 +684,12 @@ where
         &self,
         secret_key: &SignatureSecretKey,
     ) -> Result<SignaturePublicKey, Self::Error> {
+        let (sk_len, pk_len, _) = self.lens();
         let bytes: &[u8] = secret_key.as_bytes();
-        if bytes.len() != HYBRID_SK_LEN {
+        if bytes.len() != sk_len {
             return Err(HybridSuiteError::Layout(format!(
-                "hybrid SK length {} (expected {})",
-                bytes.len(),
-                HYBRID_SK_LEN
+                "hybrid SK length {} (expected {sk_len})",
+                bytes.len()
             )));
         }
         let (ed_sk_bytes, mldsa_sk_bytes) = bytes.split_at(ED25519_SK_LEN);
@@ -586,14 +708,17 @@ where
             )));
         }
 
-        let mldsa_sk_arr: [u8; ml_dsa_65::SK_LEN] = mldsa_sk_bytes
-            .try_into()
-            .map_err(|_| HybridSuiteError::Layout("ml-dsa-65 SK slice".to_string()))?;
-        let mldsa_sk = ml_dsa_65::PrivateKey::try_from_bytes(mldsa_sk_arr)
-            .map_err(|e| HybridSuiteError::Pqc(format!("ml-dsa-65 SK parse: {e}")))?;
-        let mldsa_pk_bytes = mldsa_sk.get_public_key().into_bytes();
+        let dsa = self.dsa();
+        let mldsa_pk_bytes = with_dsa!(dsa, m => {
+            let arr: [u8; m::SK_LEN] = mldsa_sk_bytes
+                .try_into()
+                .map_err(|_| HybridSuiteError::Layout(format!("{} SK slice", dsa.name())))?;
+            let sk = m::PrivateKey::try_from_bytes(arr)
+                .map_err(|e| HybridSuiteError::Pqc(format!("{} SK parse: {e}", dsa.name())))?;
+            sk.get_public_key().into_bytes().to_vec()
+        });
 
-        let mut pk = Vec::with_capacity(HYBRID_PK_LEN);
+        let mut pk = Vec::with_capacity(pk_len);
         pk.extend_from_slice(ed_pk_bytes);
         pk.extend_from_slice(&mldsa_pk_bytes);
         Ok(SignaturePublicKey::new(pk))
@@ -604,12 +729,12 @@ where
         secret_key: &SignatureSecretKey,
         data: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
+        let (sk_len, _, sig_len) = self.lens();
         let bytes: &[u8] = secret_key.as_bytes();
-        if bytes.len() != HYBRID_SK_LEN {
+        if bytes.len() != sk_len {
             return Err(HybridSuiteError::Layout(format!(
-                "hybrid SK length {} (expected {})",
-                bytes.len(),
-                HYBRID_SK_LEN
+                "hybrid SK length {} (expected {sk_len})",
+                bytes.len()
             )));
         }
         let (ed_sk_bytes, mldsa_sk_bytes) = bytes.split_at(ED25519_SK_LEN);
@@ -627,18 +752,21 @@ where
             )));
         }
 
-        let mldsa_sk_arr: [u8; ml_dsa_65::SK_LEN] = mldsa_sk_bytes
-            .try_into()
-            .map_err(|_| HybridSuiteError::Layout("ml-dsa-65 SK slice".to_string()))?;
-        let mldsa_sk = ml_dsa_65::PrivateKey::try_from_bytes(mldsa_sk_arr)
-            .map_err(|e| HybridSuiteError::Pqc(format!("ml-dsa-65 SK parse: {e}")))?;
         // Empty context is the standard "no ctx" choice from FIPS-204
         // §5.2; binds nothing extra into the signature.
-        let mldsa_sig = mldsa_sk
-            .try_sign(data, &[])
-            .map_err(|e| HybridSuiteError::Pqc(format!("ml-dsa-65 sign: {e}")))?;
+        let dsa = self.dsa();
+        let mldsa_sig = with_dsa!(dsa, m => {
+            let arr: [u8; m::SK_LEN] = mldsa_sk_bytes
+                .try_into()
+                .map_err(|_| HybridSuiteError::Layout(format!("{} SK slice", dsa.name())))?;
+            let sk = m::PrivateKey::try_from_bytes(arr)
+                .map_err(|e| HybridSuiteError::Pqc(format!("{} SK parse: {e}", dsa.name())))?;
+            sk.try_sign(data, &[])
+                .map_err(|e| HybridSuiteError::Pqc(format!("{} sign: {e}", dsa.name())))?
+                .to_vec()
+        });
 
-        let mut out = Vec::with_capacity(HYBRID_SIG_LEN);
+        let mut out = Vec::with_capacity(sig_len);
         out.extend_from_slice(&ed_sig);
         out.extend_from_slice(&mldsa_sig);
         Ok(out)
@@ -650,19 +778,18 @@ where
         signature: &[u8],
         data: &[u8],
     ) -> Result<(), Self::Error> {
+        let (_, pk_len, sig_len) = self.lens();
         let pk_bytes: &[u8] = public_key.as_bytes();
-        if pk_bytes.len() != HYBRID_PK_LEN {
+        if pk_bytes.len() != pk_len {
             return Err(HybridSuiteError::Layout(format!(
-                "hybrid PK length {} (expected {})",
-                pk_bytes.len(),
-                HYBRID_PK_LEN
+                "hybrid PK length {} (expected {pk_len})",
+                pk_bytes.len()
             )));
         }
-        if signature.len() != HYBRID_SIG_LEN {
+        if signature.len() != sig_len {
             return Err(HybridSuiteError::Layout(format!(
-                "hybrid signature length {} (expected {})",
-                signature.len(),
-                HYBRID_SIG_LEN
+                "hybrid signature length {} (expected {sig_len})",
+                signature.len()
             )));
         }
         let (ed_pk_bytes, mldsa_pk_bytes) = pk_bytes.split_at(ED25519_PK_LEN);
@@ -674,17 +801,21 @@ where
             .verify(&ed_pk, ed_sig, data)
             .map_err(HybridSuiteError::Base)?;
 
-        // ML-DSA-65 half — verifies independently. Both halves must
-        // pass for the hybrid signature to be considered valid.
-        let mldsa_pk_arr: [u8; ml_dsa_65::PK_LEN] = mldsa_pk_bytes
-            .try_into()
-            .map_err(|_| HybridSuiteError::Layout("ml-dsa-65 PK slice".to_string()))?;
-        let mldsa_pk = ml_dsa_65::PublicKey::try_from_bytes(mldsa_pk_arr)
-            .map_err(|e| HybridSuiteError::Pqc(format!("ml-dsa-65 PK parse: {e}")))?;
-        let mldsa_sig_arr: [u8; ml_dsa_65::SIG_LEN] = mldsa_sig_bytes
-            .try_into()
-            .map_err(|_| HybridSuiteError::Layout("ml-dsa-65 sig slice".to_string()))?;
-        if !mldsa_pk.verify(data, &mldsa_sig_arr, &[]) {
+        // ML-DSA half — verifies independently. Both halves must pass for
+        // the hybrid signature to be considered valid.
+        let dsa = self.dsa();
+        let ok = with_dsa!(dsa, m => {
+            let pk_arr: [u8; m::PK_LEN] = mldsa_pk_bytes
+                .try_into()
+                .map_err(|_| HybridSuiteError::Layout(format!("{} PK slice", dsa.name())))?;
+            let pk = m::PublicKey::try_from_bytes(pk_arr)
+                .map_err(|e| HybridSuiteError::Pqc(format!("{} PK parse: {e}", dsa.name())))?;
+            let sig_arr: [u8; m::SIG_LEN] = mldsa_sig_bytes
+                .try_into()
+                .map_err(|_| HybridSuiteError::Layout(format!("{} sig slice", dsa.name())))?;
+            pk.verify(data, &sig_arr, &[])
+        });
+        if !ok {
             return Err(HybridSuiteError::SignatureVerify);
         }
         Ok(())
@@ -741,18 +872,63 @@ pub type HybridProductionError = HybridSuiteError<RustCryptoSuiteError>;
 mod tests {
     use super::*;
 
-    /// `HybridCryptoProvider` exposes exactly one cipher suite — the
-    /// hybrid one. No other suites leak out.
+    /// `HybridCryptoProvider` exposes exactly the two hybrid suites
+    /// (0xF103 preferred, 0xF101 kept). No classical suite leaks out.
     #[test]
-    fn provider_advertises_only_hybrid_suite() {
+    fn provider_advertises_only_hybrid_suites() {
         let p = HybridCryptoProvider::new();
         let suites = p.supported_cipher_suites();
-        assert_eq!(suites, vec![hybrid_cipher_suite()]);
+        assert_eq!(
+            suites,
+            vec![MlsSuite::F103.cipher_suite(), hybrid_cipher_suite()]
+        );
         assert!(p.cipher_suite_provider(hybrid_cipher_suite()).is_some());
+        assert!(p.cipher_suite_provider(MlsSuite::F103.cipher_suite()).is_some());
+        assert!(p.cipher_suite_provider(CipherSuite::from(0xF102)).is_none());
         assert!(
             p.cipher_suite_provider(CipherSuite::CURVE25519_AES128)
                 .is_none()
         );
+    }
+
+    /// 0xF103: Ed25519 ‖ ML-DSA-87 sizes, roundtrip, tamper detection, and
+    /// no cross-acceptance with 0xF101 keys or signatures.
+    #[test]
+    fn f103_signature_and_kem() {
+        let f103 = build_mls_suite(MlsSuite::F103).unwrap();
+        let f101 = build_mls_suite(MlsSuite::F101).unwrap();
+        assert_eq!(f103.cipher_suite(), CipherSuite::from(0xF103));
+
+        let (sk, pk) = f103.signature_key_generate().unwrap();
+        assert_eq!(sk.as_bytes().len(), 64 + fips204::ml_dsa_87::SK_LEN);
+        assert_eq!(pk.as_bytes().len(), 32 + 2592);
+        assert_eq!(f103.signature_key_derive_public(&sk).unwrap(), pk);
+        let sig = f103.sign(&sk, b"m").unwrap();
+        assert_eq!(sig.len(), 64 + 4627);
+        f103.verify(&pk, &sig, b"m").unwrap();
+        let mut bad = sig.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(f103.verify(&pk, &bad, b"m").is_err());
+        assert!(f103.verify(&pk, &sig, b"n").is_err());
+        // Keys and signatures of one suite are not accepted by the other.
+        assert!(f101.verify(&pk, &sig, b"m").is_err());
+        assert!(f101.sign(&sk, b"m").is_err());
+        assert_eq!(suite_for_signature_key(pk.as_bytes().len()), Some(MlsSuite::F103));
+        let (_, pk101) = f101.signature_key_generate().unwrap();
+        assert_eq!(suite_for_signature_key(pk101.as_bytes().len()), Some(MlsSuite::F101));
+        assert_eq!(suite_for_signature_key(99), None);
+
+        // HPKE seal/open through X25519 + ML-KEM-1024 + AES-256-GCM.
+        let (hsk, hpk) = f103.kem_generate().unwrap();
+        assert_eq!(hpk.as_ref().len(), 32 + 1568);
+        let ct = f103.hpke_seal(&hpk, b"info", Some(b"aad"), b"secret").unwrap();
+        assert_eq!(f103.hpke_open(&ct, &hsk, &hpk, b"info", Some(b"aad")).unwrap().as_slice(), b"secret");
+        // A 0xF101 key does not fit the 0xF103 KEM.
+        let (_, hpk101) = f101.kem_generate().unwrap();
+        assert!(f103.hpke_seal(&hpk101, b"info", None, b"x").is_err());
+        assert_eq!(f103.aead_key_size(), 32);
+        assert_eq!(f101.aead_key_size(), 16);
+        assert_eq!(f103.kdf_extract_size(), 32, "GroupId stays 32 bytes");
     }
 
     /// End-to-end signature round-trip through the hybrid wrapper:

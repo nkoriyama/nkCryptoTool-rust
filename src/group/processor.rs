@@ -44,7 +44,7 @@ use mls_rs::{Client, ExtensionList, MlsMessage, WireFormat};
 use mls_rs_core::crypto::{CipherSuiteProvider, CryptoProvider};
 use zeroize::Zeroizing;
 
-use crate::group::crypto_adapter::{hybrid_cipher_suite, HybridCryptoProvider};
+use crate::group::crypto_adapter::HybridCryptoProvider;
 use crate::group::redb_storage::{
     RedbGroupStateStorage, RedbKeyPackageStorage, RedbPreSharedKeyStorage,
 };
@@ -207,12 +207,14 @@ impl GroupIdentityProvider {
                 )
             })?;
 
-        let provider = self
-            .crypto
-            .cipher_suite_provider(hybrid_cipher_suite())
-            .ok_or_else(|| {
-                GroupIdentityProviderError::InvalidBinding("unsupported cipher suite".to_string())
-            })?;
+        // The member's hybrid key length names its suite (0xF101 / 0xF103).
+        let provider = crate::group::crypto_adapter::suite_for_signature_key(
+            signing_identity.signature_key.as_bytes().len(),
+        )
+        .and_then(|s| self.crypto.cipher_suite_provider(s.cipher_suite()))
+        .ok_or_else(|| {
+            GroupIdentityProviderError::InvalidBinding("unsupported cipher suite".to_string())
+        })?;
 
         if !crate::group::binding::verify_binding(
             &provider,
@@ -291,6 +293,8 @@ type MlsClient = Client<MlsConfig>;
 pub struct GroupChatProcessor {
     pub(crate) client: MlsClient,
     storage: GroupStorage,
+    /// The MLS cipher suite of this storage (fixed per storage; see `new`).
+    mls_suite: crate::group::crypto_adapter::MlsSuite,
     /// Transport used to send Welcomes (and, in P5+, Commits and
     /// Application messages). Wrapped in `Arc<dyn>` so the processor
     /// owns it but the same endpoint can be shared with other
@@ -488,20 +492,49 @@ impl GroupChatProcessor {
         transport_dsa_priv: Option<zeroize::Zeroizing<Vec<u8>>>,
     ) -> Result<Self, GroupError> {
         let crypto = HybridCryptoProvider::new();
-        let suite_id = hybrid_cipher_suite();
-        let suite = crypto.cipher_suite_provider(suite_id).ok_or_else(|| {
-            GroupError::Backend(
-                "hybrid cipher suite (0xF101) construction failed; \
-                 is OpenSSL configured with X25519 + SHA-256 + AES-128-GCM?"
-                    .to_string(),
-            )
-        })?;
 
         // Load existing identity from the application_data table, or
         // generate + store one on first use.
         const IDENTITY_SK_KEY: &str = "mls:identity:sk";
         const IDENTITY_PK_KEY: &str = "mls:identity:pk";
+        // The cipher suite of this storage (u16 BE). An mls-rs client holds
+        // one signing key, and a group cannot change suite, so the suite is
+        // fixed per storage: new storage uses 0xF103 (ML-KEM-1024 /
+        // ML-DSA-87); storage created before the record existed keeps
+        // 0xF101. Moving an old storage means a new one and new groups.
+        const SUITE_KEY: &str = "mls:suite";
         let app = storage.application_data_storage()?;
+        let recorded = app
+            .get(SUITE_KEY)
+            .map_err(|e| GroupError::Storage(format!("read suite: {e}")))?;
+        let mls_suite = match recorded.as_ref().map(|v| v.as_slice()) {
+            Some([hi, lo]) => crate::group::crypto_adapter::MlsSuite::from_cipher_suite(
+                mls_rs::CipherSuite::from(u16::from_be_bytes([*hi, *lo])),
+            )
+            .ok_or_else(|| GroupError::Storage("unknown MLS suite recorded in storage".into()))?,
+            Some(_) => return Err(GroupError::Storage("malformed MLS suite record".into())),
+            None => {
+                let has_identity = app
+                    .get(IDENTITY_SK_KEY)
+                    .map_err(|e| GroupError::Storage(format!("read identity sk: {e}")))?
+                    .is_some();
+                let s = if has_identity {
+                    crate::group::crypto_adapter::MlsSuite::F101
+                } else {
+                    crate::group::crypto_adapter::MlsSuite::F103
+                };
+                app.insert(SUITE_KEY, &s.id().to_be_bytes())
+                    .map_err(|e| GroupError::Storage(format!("write suite: {e}")))?;
+                s
+            }
+        };
+        let suite_id = mls_suite.cipher_suite();
+        let suite = crypto.cipher_suite_provider(suite_id).ok_or_else(|| {
+            GroupError::Backend(format!(
+                "MLS cipher suite {:#06x} construction failed",
+                mls_suite.id()
+            ))
+        })?;
         let (signing_key, signing_pub) = match (
             app.get(IDENTITY_SK_KEY)
                 .map_err(|e| GroupError::Storage(format!("read identity sk: {e}")))?,
@@ -598,6 +631,7 @@ impl GroupChatProcessor {
         Ok(Self {
             client,
             storage,
+            mls_suite,
             endpoint,
             inbox: None,
             group_locks: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -781,6 +815,33 @@ impl GroupChatProcessor {
     ///
     /// [`export_key_package`]: Self::export_key_package
     /// [`join_group_from_welcome`]: Self::join_group_from_welcome
+    /// The MLS cipher suite of this processor's storage.
+    pub fn mls_suite(&self) -> crate::group::crypto_adapter::MlsSuite {
+        self.mls_suite
+    }
+
+    /// Refuse a KeyPackage / Welcome of another cipher suite with an error
+    /// that says what to do, instead of mls-rs's generic failure. A storage
+    /// holds one suite, and a group cannot change suite.
+    fn check_peer_suite(
+        &self,
+        what: &str,
+        cs: Option<mls_rs::CipherSuite>,
+    ) -> Result<(), GroupError> {
+        let Some(cs) = cs else { return Ok(()) };
+        if cs == self.mls_suite.cipher_suite() {
+            return Ok(());
+        }
+        Err(GroupError::InvalidWelcome(format!(
+            "{what} is for MLS cipher suite {:#06x}, this storage uses {:#06x}; \
+             members of one group need storages of the same suite (storage \
+             created before 0xF103 stays on 0xF101: a new storage and new groups \
+             move it)",
+            u16::from(cs),
+            self.mls_suite.id()
+        )))
+    }
+
     pub async fn add_member(
         &self,
         gid: &GroupId,
@@ -798,6 +859,7 @@ impl GroupChatProcessor {
                 key_package.wire_format()
             )));
         }
+        self.check_peer_suite("KeyPackage", key_package.cipher_suite())?;
 
         // Held across load → commit → write, like every other mutation path.
         let _guard = self.lock_group(gid.as_bytes()).await;
@@ -879,9 +941,9 @@ impl GroupChatProcessor {
     /// Failure modes:
     /// - `GroupError::InvalidWelcome` — `welcome_bytes` is not a
     ///   `Welcome` (wrong wire format, malformed encoding, or for a
-    ///   group whose cipher suite we don't support — our provider
-    ///   advertises only `0xF101`, so a classical-suite Welcome
-    ///   surfaces here).
+    ///   group whose cipher suite is not this storage's — `0xF103` or
+    ///   `0xF101` per storage, so a classical-suite Welcome or one of the
+    ///   other hybrid suite surfaces here).
     /// - `GroupError::Backend(_)` — mls-rs rejected the Welcome for a
     ///   reason that doesn't fit the categories above (e.g. the
     ///   `KeyPackage` we previously generated was already consumed).
@@ -898,6 +960,7 @@ impl GroupChatProcessor {
                 welcome.wire_format()
             )));
         }
+        self.check_peer_suite("Welcome", welcome.cipher_suite())?;
 
         let (mut group, _info) = self
             .client
@@ -1890,7 +1953,11 @@ impl GroupChatProcessor {
 
     fn verify_member_binding(&self, signing_identity: &SigningIdentity) -> bool {
         let crypto = HybridCryptoProvider::new();
-        let provider = match crypto.cipher_suite_provider(hybrid_cipher_suite()) {
+        let provider = match crate::group::crypto_adapter::suite_for_signature_key(
+            signing_identity.signature_key.as_bytes().len(),
+        )
+        .and_then(|s| crypto.cipher_suite_provider(s.cipher_suite()))
+        {
             Some(p) => p,
             None => return false,
         };
@@ -2706,6 +2773,72 @@ mod tests {
         let proc =
             GroupChatProcessor::new(display_name, Arc::new(ep), storage, None).expect("builder");
         (proc, dir)
+    }
+
+    /// Phase 3a: new storage uses 0xF103 and records it; storage that
+    /// already had an identity but no record (pre-0xF103) stays 0xF101; the
+    /// record is what is read on the next open.
+    #[tokio::test]
+    async fn new_storage_uses_f103_and_legacy_storage_keeps_f101() {
+        use crate::group::crypto_adapter::MlsSuite;
+        let (proc, _dir) = build_proc("alice", 1);
+        assert_eq!(proc.mls_suite(), MlsSuite::F103);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        {
+            // A pre-0xF103 storage: identity keys present, no suite record.
+            let storage =
+                GroupStorage::open_at(&path, crate::group::storage::test_passphrase()).unwrap();
+            let p = crate::group::crypto_adapter::build_mls_suite(MlsSuite::F101).unwrap();
+            let (sk, pk) = p.signature_key_generate().unwrap();
+            let app = storage.application_data_storage().unwrap();
+            app.insert("mls:identity:sk", sk.as_bytes()).unwrap();
+            app.insert("mls:identity:pk", pk.as_bytes()).unwrap();
+        }
+        for _ in 0..2 {
+            let storage =
+                GroupStorage::open_at(&path, crate::group::storage::test_passphrase()).unwrap();
+            let net = MockNetwork::new();
+            let ep = net.register(PeerId::new([2; 32]), vec![PROTO_MLS]);
+            let proc = GroupChatProcessor::new("old", Arc::new(ep), storage, None).unwrap();
+            assert_eq!(proc.mls_suite(), MlsSuite::F101);
+            proc.create_group().await.expect("an 0xF101 group still works");
+        }
+    }
+
+    /// Two storages of different suites cannot share a group, and the error
+    /// says why rather than failing deep in mls-rs.
+    #[tokio::test]
+    async fn a_key_package_of_another_suite_is_refused_clearly() {
+        use crate::group::crypto_adapter::MlsSuite;
+        let (alice, _da) = build_proc("alice", 1);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bob.db");
+        {
+            let storage =
+                GroupStorage::open_at(&path, crate::group::storage::test_passphrase()).unwrap();
+            storage
+                .application_data_storage()
+                .unwrap()
+                .insert("mls:suite", &MlsSuite::F101.id().to_be_bytes())
+                .unwrap();
+        }
+        let net = MockNetwork::new();
+        let ep = net.register(PeerId::new([2; 32]), vec![PROTO_MLS]);
+        let bob = GroupChatProcessor::new(
+            "bob",
+            Arc::new(ep),
+            GroupStorage::open_at(&path, crate::group::storage::test_passphrase()).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bob.mls_suite(), MlsSuite::F101);
+
+        let gid = alice.create_group().await.unwrap();
+        let kp = bob.export_key_package().await.unwrap();
+        let err = alice.add_member(&gid, &kp).await.unwrap_err().to_string();
+        assert!(err.contains("0xf101") && err.contains("0xf103"), "{err}");
     }
 
     /// Smoke test inherited from P1: build a processor, create a group,

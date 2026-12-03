@@ -19,6 +19,7 @@
 | P2P の ticket | version 1 | 複合 ID を持つサーバは version 2 | 旧版は v2 の ticket で止まる（ピンなしでは接続しない） |
 | ペアリング | ML-DSA-65 / KeyBundle v1 | `--tri-id` で複合 ID / KeyBundle v2 | 複合 ID でのペアリングは v4 が必要 |
 | PQFS（受信箱経由の一回送信） | 受信者の束 v1（ML-DSA-65） | 束 v2（複合 ID、3 つの署名）、prekey は 2 つの署名 | 旧版は v2 の束を読めない。受信箱サーバの更新は不要 |
+| MLS グループチャット | suite `0xF101`: X25519 + ML-KEM-768、AES-128-GCM、Ed25519 ‖ ML-DSA-65 | **suite `0xF103`**: X25519 + ML-KEM-1024、AES-256-GCM、Ed25519 ‖ ML-DSA-87（新しく作る保存場所） | スイートの違う保存場所同士は同じグループに入れない。既存の保存場所は `0xF101` のまま |
 | `--mode ecc` | 警告だけ | 暗号化・署名は**既定で拒否**（`--allow-classical-only` で許可） | 既存の ECC ファイルの復号・検証は従来どおり |
 
 **旧い形式は読み取り専用で残る**: NKKB v1、NKCS v1/v2、P2P の v3 ALPN、NKB v1 は、これまでどおり読み・検証できる。
@@ -142,6 +143,20 @@ nkct --prekey-cmd init-identity --tri-id --keybundle-handle alice \
   残っていると v2 の束を持つ送信者が拒否してしまう。保存場所は ID の種類を記録しており、混ぜると拒否する。
 - `publish` / `maintain` にも同じ `--tri-id` と `--prekey-storage` を付ける（省略すると既定の保存場所
   `~/.local/share/nkct/prekeys.db` が使われる）。
+
+## 8.5 MLS グループチャット
+
+新しく作る MLS の保存場所（`--mls-storage`、既定 `~/.local/share/nkct/groups.db`）は suite `0xF103` を使う
+（X25519 + ML-KEM-1024、HKDF-SHA256 + AES-256-GCM、Ed25519 ‖ ML-DSA-87）。保存場所は作ったときのスイートを記録し、
+**それより前からある保存場所は `0xF101` のまま**動き続ける。既存のグループも、これまでどおり使える。
+
+- MLS はグループのスイートを途中で変えられない。1 つの保存場所は 1 つのスイートしか持たない。
+- **スイートの違う保存場所同士は、同じグループに入れない**。KeyPackage や Welcome のスイートが違うと、
+  `KeyPackage is for MLS cipher suite 0xf101, this storage uses 0xf103` のように理由を示して拒否する。
+- `0xF103` へ移るには、メンバー全員が新しい保存場所を作り（`--mls-storage` に新しいパスを渡す）、グループを作り直す。
+  旧い保存場所は、旧いグループの履歴を読むために残しておける。
+- KDF を SHA-256 のままにしているのは、グループ ID（32 バイト）の長さを変えないため。鍵の材料は 256 ビットあり、
+  AEAD の鍵を AES-256 に広げたのがこのスイートでの変更点。
 
 ## 9. `--mode ecc` を使っていた場合
 
