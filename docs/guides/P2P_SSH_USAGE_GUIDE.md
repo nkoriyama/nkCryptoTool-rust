@@ -189,10 +189,12 @@ nkct --serve-shell --mode pqc \
   --shell-policy ./team.shell-policy --audit-log ./shell-audit.log
 ```
 
-- 投影される指紋は各メンバーの **transport ML-DSA 指紋**（NKCB バインディング検証済み）で、
-  シェル／フォワード認可が比較する指紋と一致する。
+- 投影される指紋は各メンバーの **transport 指紋**（バインディング検証済み）で、
+  シェル／フォワード認可が比較する指紋と一致する。ML-DSA の ID で入ったメンバー（`NKCB`）は ML-DSA 指紋、
+  `--tri-id` で入ったメンバー（`NKC2`）は複合 ID の指紋になる。後者はクライアントも `--tri-id` で接続する
+  （[PQ 移行ガイド §8.5](PQ_MIGRATION_GUIDE.md)）。
 - バインディングが無効なメンバーは投影されない（自己申告の身元はポリシーに入らない）。
-- 認可は **iroh ノード id ではなく ML-DSA 指紋**で行う。
+- 認可は **iroh ノード id ではなく署名鍵の指紋**（ML-DSA または複合 ID）で行う。
 - メンバー管理は `--mls-cmd add-member` / `remove-member`（詳細は
   [CHAT_USAGE_GUIDE.md](CHAT_USAGE_GUIDE.md)）。
 
