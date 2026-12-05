@@ -18,6 +18,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **PQFS（受信箱経由の一回送信）に ML-KEM-1024 を足した**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 3c）。
+  複合 ID（`--tri-id`）で新しく作る保存場所は、固定鍵と prekey が X25519 + ML-KEM-1024 になる（受信者の束 v2 の suite `0x02`、
+  封筒 NKO1 version 2）。ML-DSA の ID の保存場所と既存の保存場所は X-Wing（ML-KEM-768）のまま（固定鍵は配った束に結び付いて
+  いるので自動では移さない。上げるには新しい保存場所で作り直す。[移行ガイド §8](./docs/guides/PQ_MIGRATION_GUIDE.md)）。
+  ML-KEM-1024 の束は、この変更より前の nkct では読めない。
+
 - **保存場所の at-rest 鍵を ML-KEM-1024 にした**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 3b）。
   MLS・受信箱サーバ・prekey の DB の鍵（DEK）を、X25519 + ML-KEM-1024（HKDF-SHA512 / AES-256-GCM）で包む。
   既存の保存場所は **開いたときに自動で移る**: `at-rest.key` を v2 にし（旧い ML-KEM-768 の鍵も残す。鍵ファイルを共有する
@@ -129,6 +135,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **複合 ID での `--prekey-cmd init-identity --tri-id` が失敗していた**。固定鍵を作ってから署名者の種類を記録しようとしたため、
+  ML-DSA の旧い保存場所と判定されて拒否されていた。種類を先に記録するようにした。
 - **ML-KEM-512 / 1024 の受信者へ暗号化すると、復号できないファイルができていた。** KeyBundle や keyring の
   鍵に暗号化するとき、ヘッダの KEM 名は `--kem-algo`（既定 `ML-KEM-768`）から取っていた。一方、rustcrypto
   バックエンドは名前を無視して鍵長で方式を選んでいた。そのため 1024 の鍵へ暗号化すると、送信は成功するのに
