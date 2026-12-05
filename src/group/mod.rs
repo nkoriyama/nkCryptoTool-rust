@@ -35,7 +35,7 @@ pub use at_rest::{
     current_rollback_epoch, open_at_rest_storage, resolve_dek, rotate_dek, AtRestKey, AtRestPaths,
 };
 pub use crypto_adapter::{hybrid_cipher_suite, HYBRID_SUITE_ID};
-pub use processor::GroupChatProcessor;
+pub use processor::{GroupChatProcessor, TransportKey};
 pub use storage::GroupStorage;
 pub use types::{
     AddMemberOutput, GroupError, GroupId, GroupMessage, GroupSummary, IncomingGroupEvent,

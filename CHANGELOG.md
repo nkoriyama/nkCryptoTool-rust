@@ -18,6 +18,10 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **MLS のメンバーの P2P の ID に複合 ID を使えるようにした**（`--mls-cmd ... --tri-id`）。credential の binding が
+  keyring の複合 ID（Ed25519 ‖ ML-DSA-87）を束ね（`NKC2`）、`project-policy` は複合 ID の指紋を出す。これで `--tri-id` で
+  接続する相手を MLS のメンバー一覧から許可できる。`NKCB`（ML-DSA-65）のメンバーとは混在できるが、`NKC2` のメンバーがいる
+  グループにこの変更より前の nkct は参加できない（[移行ガイド §8.5](./docs/guides/PQ_MIGRATION_GUIDE.md)）。
 - **PQFS（受信箱経由の一回送信）に ML-KEM-1024 を足した**（[PQ 多様化設計](./docs/design/PQ_DIVERSITY_DESIGN.md) Phase 3c）。
   複合 ID（`--tri-id`）で新しく作る保存場所は、固定鍵と prekey が X25519 + ML-KEM-1024 になる（受信者の束 v2 の suite `0x02`、
   封筒 NKO1 version 2）。ML-DSA の ID の保存場所と既存の保存場所は X-Wing（ML-KEM-768）のまま（固定鍵は配った束に結び付いて

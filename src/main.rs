@@ -360,6 +360,8 @@ struct Args {
     /// carries it. A server with it hands out a version-2 ticket that pins the
     /// composite fingerprint (older clients cannot read it); its ML-DSA
     /// identity, if it has one, still answers v1 tickets and v3 peers.
+    /// MLS (`--mls-cmd`): the credential binds this composite identity as the
+    /// member's transport identity (`NKC2`) instead of `--signing-privkey`.
     #[arg(long)]
     tri_id: bool,
 
@@ -1888,8 +1890,50 @@ fn load_tri_identity_for_p2p(
     config: &mut CryptoConfig,
     passphrase: &mut Option<Zeroizing<String>>,
 ) -> anyhow::Result<()> {
+    let (sk, pass) =
+        unlock_tri_identity(keyring_db, handle, &config.key_dir, passphrase.clone(), "P2P")?;
+    config.tri_identity = Some(nkct::composite_sig::SharedTriSecret(std::sync::Arc::new(sk)));
+    *passphrase = Some(pass);
+    Ok(())
+}
+
+/// The transport identity an MLS credential binds: the keyring's composite ID
+/// with `--tri-id` (credential `NKC2`; the roster then projects composite
+/// fingerprints, the ones a `--tri-id` peer presents in the v4 handshake),
+/// else the ML-DSA-65 `--signing-privkey` (`NKCB`, ephemeral when absent).
+fn mls_transport_key(
+    tri_id: bool,
+    keyring_db: Option<&str>,
+    handle: Option<&str>,
+    key_dir: &str,
+    transport_dsa_priv: Option<Zeroizing<Vec<u8>>>,
+) -> anyhow::Result<nkct::group::TransportKey> {
+    if !tri_id {
+        return Ok(nkct::group::TransportKey::MlDsa65(transport_dsa_priv));
+    }
+    let (sk, _) = unlock_tri_identity(
+        keyring_db,
+        handle,
+        key_dir,
+        None,
+        "MLS",
+    )?;
+    Ok(nkct::group::TransportKey::Composite(nkct::composite_sig::SharedTriSecret(
+        std::sync::Arc::new(sk),
+    )))
+}
+
+/// Unlock the keyring's composite ID (`handle`, else "me"). Returns the key
+/// and the passphrase that opened it.
+fn unlock_tri_identity(
+    keyring_db: Option<&str>,
+    handle: Option<&str>,
+    key_dir: &str,
+    passphrase: Option<Zeroizing<String>>,
+    purpose: &str,
+) -> anyhow::Result<(nkct::composite_sig::TriSecretKey, Zeroizing<String>)> {
     use nkct::keyring::{KeyringStore, TRI_ID_ALGO};
-    let db = keyring_db_path(keyring_db, Some(&config.key_dir));
+    let db = keyring_db_path(keyring_db, Some(key_dir));
     if !db.exists() {
         anyhow::bail!("--tri-id: no keyring at {}", db.display());
     }
@@ -1910,10 +1954,10 @@ fn load_tri_identity_for_p2p(
             db.display()
         );
     };
-    let pass = match passphrase.clone() {
+    let pass = match passphrase {
         Some(p) => p,
         None => {
-            eprintln!("Keyring passphrase for {identity:?} (P2P composite identity):");
+            eprintln!("Keyring passphrase for {identity:?} ({purpose} composite identity):");
             nkct::utils::get_masked_passphrase()
                 .map_err(|e| anyhow::anyhow!("read passphrase: {e}"))?
         }
@@ -1922,12 +1966,10 @@ fn load_tri_identity_for_p2p(
         .unlock_tri_identity(identity, &pass)
         .map_err(|e| anyhow::anyhow!("{identity}:{TRI_ID_ALGO}: {e}"))?;
     eprintln!(
-        "[nkct] keyring: unlocked {identity}:{TRI_ID_ALGO} as P2P identity (composite {}…)",
+        "[nkct] keyring: unlocked {identity}:{TRI_ID_ALGO} as {purpose} identity (composite {}…)",
         hex::encode(&sk.public().fingerprint()[..8])
     );
-    config.tri_identity = Some(nkct::composite_sig::SharedTriSecret(std::sync::Arc::new(sk)));
-    *passphrase = Some(pass);
-    Ok(())
+    Ok((sk, pass))
 }
 
 /// Everything a KeyBundle build needs, resolved from the keyring my-identities
@@ -3892,7 +3934,10 @@ async fn run_mls_command(args: Args) -> anyhow::Result<()> {
     let key_dir = args.key_dir.clone().unwrap_or_else(|| "keys".to_string());
     let signing_key_path = resolve_key_path(&key_dir, args.signing_privkey.clone());
     let mut transport_dsa_priv = None;
-    if let Some(signing_path) = &signing_key_path {
+    if args.tri_id {
+        // The composite ID replaces the ML-DSA-65 key as the transport
+        // identity the credential binds; no --signing-privkey is read.
+    } else if let Some(signing_path) = &signing_key_path {
         if std::path::Path::new(signing_path).exists() {
             let mut dsa_passphrase = zeroize::Zeroizing::new(String::new());
             if nkct::utils::private_key_file_is_encrypted(signing_path) {
@@ -3905,11 +3950,18 @@ async fn run_mls_command(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    let mut processor = GroupChatProcessor::new(
+    let transport = mls_transport_key(
+        args.tri_id,
+        args.keyring_db.as_deref(),
+        args.keybundle_handle.as_deref(),
+        &key_dir,
+        transport_dsa_priv,
+    )?;
+    let mut processor = GroupChatProcessor::new_with_transport(
         &args.mls_display_name,
         endpoint.clone(),
         storage,
-        transport_dsa_priv,
+        transport,
     )
     .map_err(|e| anyhow::anyhow!("build GroupChatProcessor: {e}"))?;
     if let Some(url) = &args.inbox_url {
@@ -4084,7 +4136,10 @@ async fn run_mls_gui(args: Args) -> anyhow::Result<()> {
     let key_dir = args.key_dir.clone().unwrap_or_else(|| "keys".to_string());
     let signing_key_path = resolve_key_path(&key_dir, args.signing_privkey.clone());
     let mut transport_dsa_priv = None;
-    if let Some(signing_path) = &signing_key_path {
+    if args.tri_id {
+        // The composite ID replaces the ML-DSA-65 key as the transport
+        // identity the credential binds; no --signing-privkey is read.
+    } else if let Some(signing_path) = &signing_key_path {
         if std::path::Path::new(signing_path).exists() {
             let mut dsa_passphrase = zeroize::Zeroizing::new(String::new());
             if nkct::utils::private_key_file_is_encrypted(signing_path) {
@@ -4098,8 +4153,19 @@ async fn run_mls_gui(args: Args) -> anyhow::Result<()> {
     }
 
     let processor = Arc::new(
-        GroupChatProcessor::new(&args.mls_display_name, endpoint, storage, transport_dsa_priv)
-            .map_err(|e| anyhow::anyhow!("build GroupChatProcessor: {e}"))?,
+        GroupChatProcessor::new_with_transport(
+            &args.mls_display_name,
+            endpoint,
+            storage,
+            mls_transport_key(
+        args.tri_id,
+        args.keyring_db.as_deref(),
+        args.keybundle_handle.as_deref(),
+        &key_dir,
+        transport_dsa_priv,
+    )?,
+        )
+        .map_err(|e| anyhow::anyhow!("build GroupChatProcessor: {e}"))?,
     );
 
     nkct::gui::group_chat::run_group_gui(processor)

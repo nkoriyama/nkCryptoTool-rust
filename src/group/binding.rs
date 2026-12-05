@@ -28,6 +28,13 @@
 //! - **Key-commitment (anti-DSKS)**: the signer's MLS public key is inside the
 //!   signed message, naming the binding's subject explicitly.
 //!
+//! A member may instead bind the keyring's **composite ID** (credential magic
+//! `NKC2`, [`create_binding_composite`]): the transport half is then the
+//! composite Online signature (Ed25519 ‖ ML-DSA-87) over a message with its own
+//! prefix ([`BINDING_CONTEXT_V2`]), and the projected fingerprint is the
+//! composite fingerprint, matching what a `--tri-id` peer presents in the v4
+//! handshake. SLH-DSA is deliberately not added (PQ_DIVERSITY_DESIGN.md §8-4).
+//!
 //! Combined with the MLS roster (membership authority) and the transport
 //! handshake (live proof of control of the transport key), this yields the
 //! authenticated "MLS member ↔ transport fingerprint" mapping the allowlist is
@@ -63,6 +70,46 @@ pub const BINDING_SIG_CTX: &[u8] = b"nkct-mls-transport-binding-sig-v1";
 /// Signature scheme of the transport identity key.
 pub const TRANSPORT_DSA_ALGO: &str = "ML-DSA-65";
 
+/// Message prefix of a **composite** binding (credential magic `NKC2`): the
+/// transport identity is the keyring's composite ID, signed with its Online
+/// profile (Ed25519 ‖ ML-DSA-87) — the same pair the v4 handshake
+/// authenticates with, so the fingerprint the roster projects is the one a
+/// `--tri-id` peer presents when it connects. A distinct prefix keeps a v1
+/// (ML-DSA-65) binding and a composite one from ever verifying as each other.
+pub const BINDING_CONTEXT_V2: &[u8] = b"nkct-mls-transport-binding-v2";
+
+/// Composite-signature usage label of the transport half of a composite
+/// binding (see [`crate::composite_sig::signed_message`]).
+pub const BINDING_USAGE_V2: &[u8] = b"nkct-mls-transport-binding-v2";
+
+/// The transport identity a binding names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportPub {
+    /// Standalone ML-DSA-65 key (credential magic `NKCB`).
+    MlDsa65(Vec<u8>),
+    /// The keyring's composite ID (credential magic `NKC2`).
+    Composite(crate::composite_sig::TriPublicKey),
+}
+
+impl TransportPub {
+    /// The bytes inside the signed message and the credential.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::MlDsa65(pk) => pk.clone(),
+            Self::Composite(pk) => pk.encode(),
+        }
+    }
+
+    /// The fingerprint a peer with this identity presents in the handshake,
+    /// i.e. the key of a shell / forward policy line.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        match self {
+            Self::MlDsa65(pk) => transport_fingerprint(pk),
+            Self::Composite(pk) => pk.fingerprint(),
+        }
+    }
+}
+
 /// A member's MLS↔transport binding: the same message signed by both keys.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemberBinding {
@@ -84,10 +131,20 @@ pub enum BindingError {
 /// where `lp(x) = len(x) as be64 ‖ x`. The length prefixes and the embedded MLS
 /// public key remove field-boundary ambiguity and pin the binding's subject.
 fn binding_message(epoch: u64, mls_pub: &[u8], transport_dsa_pub: &[u8], peer_id: &[u8; 32]) -> Vec<u8> {
+    binding_message_with(BINDING_CONTEXT, epoch, mls_pub, transport_dsa_pub, peer_id)
+}
+
+fn binding_message_with(
+    context: &[u8],
+    epoch: u64,
+    mls_pub: &[u8],
+    transport_dsa_pub: &[u8],
+    peer_id: &[u8; 32],
+) -> Vec<u8> {
     let mut m = Vec::with_capacity(
-        BINDING_CONTEXT.len() + 8 + 8 + mls_pub.len() + 8 + transport_dsa_pub.len() + 32,
+        context.len() + 8 + 8 + mls_pub.len() + 8 + transport_dsa_pub.len() + 32,
     );
-    m.extend_from_slice(BINDING_CONTEXT);
+    m.extend_from_slice(context);
     m.extend_from_slice(&epoch.to_be_bytes());
     m.extend_from_slice(&(mls_pub.len() as u64).to_be_bytes());
     m.extend_from_slice(mls_pub);
@@ -146,6 +203,63 @@ pub fn verify_binding<P: CipherSuiteProvider>(
         Ok(true)
     );
     mls_ok && transport_ok
+}
+
+/// Create a composite binding: the MLS key and the composite ID (Online
+/// profile) sign the same message under [`BINDING_CONTEXT_V2`].
+pub fn create_binding_composite<P: CipherSuiteProvider>(
+    suite: &P,
+    mls_sk: &SignatureSecretKey,
+    mls_pub: &SignaturePublicKey,
+    transport: &crate::composite_sig::TriSecretKey,
+    epoch: u64,
+    peer_id: &[u8; 32],
+) -> Result<MemberBinding, BindingError> {
+    let tpub = transport.public().encode();
+    let msg = binding_message_with(BINDING_CONTEXT_V2, epoch, mls_pub.as_bytes(), &tpub, peer_id);
+    let mls_sig = suite
+        .sign(mls_sk, &msg)
+        .map_err(|e| BindingError::MlsSign(format!("{e:?}")))?;
+    let transport_sig = transport
+        .sign(crate::composite_sig::Profile::Online, BINDING_USAGE_V2, &msg)
+        .map_err(|e| BindingError::TransportSign(e.to_string()))?;
+    Ok(MemberBinding { mls_sig, transport_sig })
+}
+
+/// Verify a binding for either kind of transport identity. Each kind has its
+/// own message prefix, so a binding never verifies as the other kind.
+pub fn verify_binding_for<P: CipherSuiteProvider>(
+    suite: &P,
+    mls_pub: &SignaturePublicKey,
+    transport: &TransportPub,
+    epoch: u64,
+    peer_id: &[u8; 32],
+    binding: &MemberBinding,
+) -> bool {
+    match transport {
+        TransportPub::MlDsa65(pk) => {
+            verify_binding(suite, mls_pub, TRANSPORT_DSA_ALGO, pk, epoch, peer_id, binding)
+        }
+        TransportPub::Composite(pk) => {
+            let msg = binding_message_with(
+                BINDING_CONTEXT_V2,
+                epoch,
+                mls_pub.as_bytes(),
+                &pk.encode(),
+                peer_id,
+            );
+            let mls_ok = suite.verify(mls_pub, &binding.mls_sig, &msg).is_ok();
+            let transport_ok = pk
+                .verify(
+                    crate::composite_sig::Profile::Online,
+                    BINDING_USAGE_V2,
+                    &msg,
+                    &binding.transport_sig,
+                )
+                .is_ok();
+            mls_ok && transport_ok
+        }
+    }
 }
 
 /// Allowlist / `PeerId` key for a transport identity: SHA3-256 of its

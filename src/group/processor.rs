@@ -149,10 +149,17 @@ impl mls_rs::error::IntoAnyError for GroupIdentityProviderError {
 /// malformed identifier. Bounds are checked via slice splitting (never
 /// `offset + len`), so a huge length field cannot overflow `usize` on 32-bit
 /// targets (an earlier in-place parser could panic there).
+///
+/// `NKC2` has the same layout with the composite ID's encoding as
+/// `transport_pub`; it parses to [`TransportPub::Composite`].
 fn parse_nkcb_binding(
     id: &[u8],
-) -> Option<([u8; 32], Vec<u8>, crate::group::binding::MemberBinding)> {
-    let rest = id.strip_prefix(b"NKCB".as_slice())?;
+) -> Option<([u8; 32], crate::group::binding::TransportPub, crate::group::binding::MemberBinding)> {
+    let (composite, rest) = if let Some(r) = id.strip_prefix(b"NKCB".as_slice()) {
+        (false, r)
+    } else {
+        (true, id.strip_prefix(b"NKC2".as_slice())?)
+    };
     if rest.len() < 32 {
         return None;
     }
@@ -173,7 +180,14 @@ fn parse_nkcb_binding(
         Some(field)
     }
 
-    let transport_pub = take_lp(&mut cur)?.to_vec();
+    let transport_pub = take_lp(&mut cur)?;
+    let transport_pub = if composite {
+        crate::group::binding::TransportPub::Composite(
+            crate::composite_sig::TriPublicKey::decode(transport_pub).ok()?,
+        )
+    } else {
+        crate::group::binding::TransportPub::MlDsa65(transport_pub.to_vec())
+    };
     let mls_sig = take_lp(&mut cur)?.to_vec();
     let transport_sig = take_lp(&mut cur)?.to_vec();
     Some((
@@ -200,7 +214,7 @@ impl GroupIdentityProvider {
         // missing/malformed binding at join so no member exists without an
         // authenticated transport identity (closes the non-NKCB bypass that
         // would otherwise let an attacker join with a self-asserted PeerId).
-        let (peer_id_bytes, transport_dsa_pub, binding) = parse_nkcb_binding(&basic.identifier)
+        let (peer_id_bytes, transport_pub, binding) = parse_nkcb_binding(&basic.identifier)
             .ok_or_else(|| {
                 GroupIdentityProviderError::InvalidBinding(
                     "missing or malformed NKCB transport binding".to_string(),
@@ -216,11 +230,10 @@ impl GroupIdentityProvider {
             GroupIdentityProviderError::InvalidBinding("unsupported cipher suite".to_string())
         })?;
 
-        if !crate::group::binding::verify_binding(
+        if !crate::group::binding::verify_binding_for(
             &provider,
             &signing_identity.signature_key,
-            "ML-DSA-65",
-            &transport_dsa_pub,
+            &transport_pub,
             0, // identity-level binding
             &peer_id_bytes,
             &binding,
@@ -283,6 +296,16 @@ impl mls_rs_core::identity::IdentityProvider for GroupIdentityProvider {
 }
 
 type MlsClient = Client<MlsConfig>;
+
+/// The transport identity a processor's credential binds (see
+/// [`GroupChatProcessor::new_with_transport`]).
+pub enum TransportKey {
+    /// A standalone ML-DSA-65 key; `None` generates an ephemeral one.
+    MlDsa65(Option<zeroize::Zeroizing<Vec<u8>>>),
+    /// The keyring's composite ID (Ed25519 ‖ ML-DSA-87 ‖ SLH-DSA); the binding
+    /// uses its Online profile, the pair the v4 handshake authenticates with.
+    Composite(crate::composite_sig::SharedTriSecret),
+}
 
 /// Transport-agnostic MLS group chat orchestrator.
 ///
@@ -491,6 +514,23 @@ impl GroupChatProcessor {
         storage: GroupStorage,
         transport_dsa_priv: Option<zeroize::Zeroizing<Vec<u8>>>,
     ) -> Result<Self, GroupError> {
+        Self::new_with_transport(
+            display_name,
+            endpoint,
+            storage,
+            TransportKey::MlDsa65(transport_dsa_priv),
+        )
+    }
+
+    /// As [`Self::new`], naming the transport identity the credential binds:
+    /// an ML-DSA-65 key (`NKCB`, ephemeral when `None`), or the keyring's
+    /// composite ID (`NKC2`).
+    pub fn new_with_transport(
+        display_name: &str,
+        endpoint: Arc<dyn P2pEndpoint>,
+        storage: GroupStorage,
+        transport: TransportKey,
+    ) -> Result<Self, GroupError> {
         let crypto = HybridCryptoProvider::new();
 
         // Load existing identity from the application_data table, or
@@ -566,39 +606,54 @@ impl GroupChatProcessor {
             }
         };
 
-        // Load or generate transport ML-DSA-65 private key for the binding.
-        // Keep it in Zeroizing so the raw secret is wiped on drop (a plain Vec
-        // would linger in freed heap memory).
-        let transport_priv_key: zeroize::Zeroizing<Vec<u8>> = match transport_dsa_priv {
-            Some(priv_key) => priv_key,
-            None => {
-                // `priv_key` is already `Zeroizing<Vec<u8>>`; move it (no
-                // `.to_vec()` copy that would leave an un-wiped plain Vec).
-                let (priv_key, _, _) = crate::backend::pqc_keygen_dsa("ML-DSA-65")
-                    .map_err(|e| GroupError::Backend(format!("generate ephemeral transport key: {e}")))?;
-                priv_key
+        // The credential: `magic ‖ PeerId ‖ lp32(transport_pub) ‖ lp32(mls_sig)
+        // ‖ lp32(transport_sig) ‖ display_name`, magic `NKCB` for an ML-DSA-65
+        // transport identity and `NKC2` for the composite ID.
+        let peer_id = *endpoint.local_id().as_bytes();
+        let (magic, transport_pub_key, b): (&[u8; 4], Vec<u8>, _) = match transport {
+            TransportKey::MlDsa65(transport_dsa_priv) => {
+                // Load or generate transport ML-DSA-65 private key for the binding.
+                // Keep it in Zeroizing so the raw secret is wiped on drop (a plain Vec
+                // would linger in freed heap memory).
+                let transport_priv_key: zeroize::Zeroizing<Vec<u8>> = match transport_dsa_priv {
+                    Some(priv_key) => priv_key,
+                    None => {
+                        let (priv_key, _, _) = crate::backend::pqc_keygen_dsa("ML-DSA-65")
+                            .map_err(|e| GroupError::Backend(format!("generate ephemeral transport key: {e}")))?;
+                        priv_key
+                    }
+                };
+                let transport_pub_key = crate::backend::pqc_pub_from_priv_dsa("ML-DSA-65", &transport_priv_key)
+                    .map_err(|e| GroupError::Backend(format!("unwrap pqc public key: {e}")))?;
+                let b = crate::group::binding::create_binding(
+                    &suite,
+                    &signing_key,
+                    &signing_pub,
+                    "ML-DSA-65",
+                    &transport_priv_key,
+                    &transport_pub_key,
+                    0, // identity-level binding (epoch = 0)
+                    &peer_id,
+                )
+                .map_err(|e| GroupError::Backend(format!("create binding: {e:?}")))?;
+                (b"NKCB", transport_pub_key, b)
+            }
+            TransportKey::Composite(tri) => {
+                let b = crate::group::binding::create_binding_composite(
+                    &suite,
+                    &signing_key,
+                    &signing_pub,
+                    &tri.0,
+                    0, // identity-level binding (epoch = 0)
+                    &peer_id,
+                )
+                .map_err(|e| GroupError::Backend(format!("create binding: {e:?}")))?;
+                (b"NKC2", tri.0.public().encode(), b)
             }
         };
-        let transport_pub_key = crate::backend::pqc_pub_from_priv_dsa("ML-DSA-65", &transport_priv_key)
-            .map_err(|e| GroupError::Backend(format!("unwrap pqc public key: {e}")))?;
-
-        // Create the MemberBinding
-        let b = crate::group::binding::create_binding(
-            &suite,
-            &signing_key,
-            &signing_pub,
-            "ML-DSA-65",
-            &transport_priv_key,
-            &transport_pub_key,
-            0, // identity-level binding (epoch = 0)
-            endpoint.local_id().as_bytes(),
-        ).map_err(|e| GroupError::Backend(format!("create binding: {e:?}")))?;
-
-        // Serialize it in credential_bytes:
-        // MAGIC (4 bytes) || PeerId (32 bytes) || pub_key_len (u32) || pub_key || mls_sig_len (u32) || mls_sig || transport_sig_len (u32) || transport_sig || display_name
         let mut credential_bytes = Vec::new();
-        credential_bytes.extend_from_slice(b"NKCB");
-        credential_bytes.extend_from_slice(endpoint.local_id().as_bytes());
+        credential_bytes.extend_from_slice(magic);
+        credential_bytes.extend_from_slice(&peer_id);
         credential_bytes.extend_from_slice(&(transport_pub_key.len() as u32).to_be_bytes());
         credential_bytes.extend_from_slice(&transport_pub_key);
         credential_bytes.extend_from_slice(&(b.mls_sig.len() as u32).to_be_bytes());
@@ -1936,7 +1991,7 @@ impl GroupChatProcessor {
     fn peer_id_from_credential(cred: &mls_rs::identity::Credential) -> Option<PeerId> {
         if let mls_rs::identity::Credential::Basic(basic) = cred {
             let id = &basic.identifier;
-            if id.starts_with(b"NKCB") {
+            if id.starts_with(b"NKCB") || id.starts_with(b"NKC2") {
                 if id.len() >= 36 {
                     let mut bytes = [0u8; 32];
                     bytes.copy_from_slice(&id[4..36]);
@@ -1971,10 +2026,9 @@ impl GroupChatProcessor {
         // — that is the poisoning hole). Backward-compat for non-MLS / 1:1 use
         // is handled by the "empty allowlist = allow all" gate, not here.
         match parse_nkcb_binding(&basic.identifier) {
-            Some((peer_id, transport_pub, binding)) => crate::group::binding::verify_binding(
+            Some((peer_id, transport_pub, binding)) => crate::group::binding::verify_binding_for(
                 &provider,
                 &signing_identity.signature_key,
-                "ML-DSA-65",
                 &transport_pub,
                 0, // identity-level binding
                 &peer_id,
@@ -2254,7 +2308,7 @@ impl GroupChatProcessor {
             let Some((_peer_id, transport_pub, _b)) = parse_nkcb_binding(&basic.identifier) else {
                 continue;
             };
-            let fp = crate::group::binding::transport_fingerprint(&transport_pub);
+            let fp = transport_pub.fingerprint();
             if seen.insert(fp) {
                 out.push(fp);
             }
@@ -2773,6 +2827,83 @@ mod tests {
         let proc =
             GroupChatProcessor::new(display_name, Arc::new(ep), storage, None).expect("builder");
         (proc, dir)
+    }
+
+    /// A member whose credential binds the composite ID (`NKC2`) joins a
+    /// group with an ML-DSA-65 (`NKCB`) member: each side's join validates
+    /// the other's binding, and the roster projects the composite fingerprint
+    /// — the one a `--tri-id` peer presents in the v4 handshake — next to the
+    /// ML-DSA one.
+    #[tokio::test]
+    async fn composite_transport_binding_joins_and_projects_composite_fingerprint() {
+        let tri = crate::composite_sig::TriSecretKey::generate().unwrap();
+        let tri_fp = tri.public().fingerprint();
+        let shared = crate::composite_sig::SharedTriSecret(Arc::new(tri));
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let net = MockNetwork::new();
+        let alice = GroupChatProcessor::new_with_transport(
+            "alice",
+            Arc::new(net.register(PeerId::new([1; 32]), vec![PROTO_MLS])),
+            GroupStorage::open_at(dir_a.path().join("a.db"), crate::group::storage::test_passphrase()).unwrap(),
+            TransportKey::Composite(shared),
+        )
+        .unwrap();
+        let bob = GroupChatProcessor::new(
+            "bob",
+            Arc::new(net.register(PeerId::new([2; 32]), vec![PROTO_MLS])),
+            GroupStorage::open_at(dir_b.path().join("b.db"), crate::group::storage::test_passphrase()).unwrap(),
+            None,
+        )
+        .unwrap();
+
+        let gid = alice.create_group().await.unwrap();
+        assert_eq!(alice.projected_member_fingerprints(&gid).await.unwrap(), vec![tri_fp]);
+
+        let added = alice.add_member(&gid, &bob.export_key_package().await.unwrap()).await.unwrap();
+        assert_eq!(bob.join_group_from_welcome(&added.welcome).await.unwrap(), gid);
+
+        let mut a = alice.projected_member_fingerprints(&gid).await.unwrap();
+        let mut b = bob.projected_member_fingerprints(&gid).await.unwrap();
+        a.sort();
+        b.sort();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a, b, "both sides project the same roster");
+        assert!(a.contains(&tri_fp));
+    }
+
+    /// A credential that claims a composite ID it cannot sign for is not a
+    /// member: the forged `NKC2` binding fails verification and is never
+    /// projected.
+    #[test]
+    fn forged_composite_binding_is_refused() {
+        use crate::group::binding::{create_binding_composite, TransportPub};
+        let crypto = HybridCryptoProvider::new();
+        let suite = crypto
+            .cipher_suite_provider(crate::group::crypto_adapter::MlsSuite::F103.cipher_suite())
+            .unwrap();
+        let (msk, mpk) = suite.signature_key_generate().unwrap();
+        let attacker = crate::composite_sig::TriSecretKey::generate().unwrap();
+        let victim = crate::composite_sig::TriSecretKey::generate().unwrap();
+        let pid = [7u8; 32];
+        // Signed with the attacker's composite key, presented under the
+        // victim's public key.
+        let b = create_binding_composite(&suite, &msk, &mpk, &attacker, 0, &pid).unwrap();
+        let mut id = b"NKC2".to_vec();
+        id.extend_from_slice(&pid);
+        for f in [victim.public().encode(), b.mls_sig.clone(), b.transport_sig.clone()] {
+            id.extend_from_slice(&(f.len() as u32).to_be_bytes());
+            id.extend_from_slice(&f);
+        }
+        let (_, tp, binding) = parse_nkcb_binding(&id).expect("parses");
+        assert_eq!(tp, TransportPub::Composite(victim.public().clone()));
+        assert!(!crate::group::binding::verify_binding_for(&suite, &mpk, &tp, 0, &pid, &binding));
+        // The honest one verifies; relabelled NKCB it does not parse as a key
+        // of the right kind and does not verify.
+        let honest = TransportPub::Composite(attacker.public().clone());
+        assert!(crate::group::binding::verify_binding_for(&suite, &mpk, &honest, 0, &pid, &b));
+        let as_v1 = TransportPub::MlDsa65(attacker.public().encode());
+        assert!(!crate::group::binding::verify_binding_for(&suite, &mpk, &as_v1, 0, &pid, &b));
     }
 
     /// Phase 3a: new storage uses 0xF103 and records it; storage that

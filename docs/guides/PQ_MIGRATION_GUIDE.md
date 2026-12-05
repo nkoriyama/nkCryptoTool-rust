@@ -163,6 +163,21 @@ nkct --prekey-cmd init-identity --tri-id --keybundle-handle alice \
 - KDF を SHA-256 のままにしているのは、グループ ID（32 バイト）の長さを変えないため。鍵の材料は 256 ビットあり、
   AEAD の鍵を AES-256 に広げたのがこのスイートでの変更点。
 
+**メンバーの P2P の ID を複合 ID にする**（`--mls-cmd ... --tri-id --keybundle-handle <handle>`）:
+
+- MLS の各メンバーは、自分の MLS の鍵と P2P の ID が同じ持ち主だと示す署名（binding）を credential に持つ。
+  `--tri-id` を付けると、P2P の ID が ML-DSA-65 の鍵ではなく keyring の複合 ID になる（credential `NKC2`、
+  署名は Ed25519 ‖ ML-DSA-87）。`--signing-privkey` は読まない。
+- `project-policy` が出す指紋は複合 ID の指紋になる。これは `--tri-id` で接続してくる相手が v4 ハンドシェイクで示す指紋と
+  同じなので、MLS のメンバー一覧をそのままシェル・転送の許可に使える。格子だけが破れた場合も、グループへの追加・
+  binding・接続時の認証のすべてが Ed25519 で守られる。
+- credential はグループに入ったときのものが使われ続ける。**既存のグループで切り替えるには、そのメンバーを一度外して
+  `--tri-id` で入れ直す**（KeyPackage を `--tri-id` で作り直す）。
+- `NKC2` のメンバーがいるグループには、この変更より前の nkct は参加できない（binding を読めずに拒否する）。
+  `NKCB`（ML-DSA-65）のメンバーとは同じグループに混在できる。
+- binding に SLH-DSA は入れない。接続時の認証（v4 ハンドシェイク）にも入れていないので、binding だけ固めても
+  格子と楕円曲線の両方が破れた場合に守れる範囲が増えないため（[設計メモ](../design/PQ_DIVERSITY_DESIGN.md) §8-4）。
+
 ## 8.6 保存場所の at-rest 鍵（自動）
 
 MLS の保存場所・受信箱サーバの DB・prekey の保存場所は、DB の鍵（DEK）を `at-rest.key` の鍵で包んで守っている。
