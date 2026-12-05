@@ -106,7 +106,11 @@ spki = "0.8"
 # second, unlinked copy of the crate into the tree (which is exactly what
 # bumping it to 0.8 did — pkcs8/spki/ecdsa/sec1 stay on der 0.7).
 foreign-types = { version = "0.3", optional = true }
-openssl-src = { version = "400.0", optional = true }
+# Only a floor for the OpenSSL that `openssl/vendored` builds: the build is
+# done by openssl-sys, which takes openssl-src ^300 (through 0.9.118). A
+# requirement openssl-sys cannot meet adds a second, unused copy instead —
+# #38 moved this to 400.0 (OpenSSL 4.0) and the binary stayed on 3.6.
+openssl-src = { version = "300.6", optional = true }
 zeroize = { version = "1.0", features = ["derive"] }
 rpassword = "7.2"
 libc = "0.2"

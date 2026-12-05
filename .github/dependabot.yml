@@ -46,6 +46,12 @@ updates:
       # until then.
       - dependency-name: "foreign-types"
         update-types: ["version-update:semver-major"]
+      # openssl-src likewise: the vendored OpenSSL is built by openssl-sys,
+      # which requires openssl-src ^300 (OpenSSL 3.x). #38 bumped our line to
+      # 400 (OpenSSL 4.0); the lockfile then carried both, and the binary
+      # kept linking 3.6. Lift this when an openssl-sys release accepts 400.
+      - dependency-name: "openssl-src"
+        update-types: ["version-update:semver-major"]
 
   # GitHub Actions used by our workflows (keeps actions/checkout, cache, etc.
   # current — this is what the Node 20 deprecation bump would have surfaced).
