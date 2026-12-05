@@ -241,7 +241,7 @@ Iroh トランスポート + V3.1 PQC ハンドシェイクによるチャット
 | :--- | :--- | :--- |
 | **RustCrypto** (デフォルト, 純 Rust) | 外部 C ライブラリ非依存。`fips203` / `fips204` クレート使用。バルク AEAD のスループットは OpenSSL より低い（下記注参照）。 | コンテナ、OpenSSL 未導入環境、セキュリティ監査重視、モバイル |
 | **OpenSSL** | 高度に最適化されたアセンブリ実装。OpenSSL 3.5+ で PQC (ML-KEM/ML-DSA) もネイティブサポート。大容量ファイル暗号化が最速。 | サーバー、大規模データ処理、既存の C++ 版との併用 |
-| **OpenSSL (Vendored)** | **[NEW]** OpenSSL 3.6.2 をソースからビルドして静的リンク。環境依存を排除。 | Windows、古い Linux (Ubuntu 24.04 等)、静的バイナリ配布 |
+| **OpenSSL (Vendored)** | **[NEW]** OpenSSL 3.6 系（現在 3.6.3）をソースからビルドして静的リンク。環境依存を排除。 | Windows、古い Linux (Ubuntu 24.04 等)、静的バイナリ配布 |
 
 ## **バックエンド選択ガイド**
 
@@ -374,7 +374,7 @@ Containerfile を選びます（各ファイルが 1 アーキテクチャ分の
 ビルド成果物: `target/release/nkct`
 
 #### **2. OpenSSL バックエンド (Vendored/静的リンク)**
-OpenSSL 3.6.2 をソースからビルドし、バイナリに静的リンクします。システム側の OpenSSL に依存したくない場合や Windows でのビルドに使用します。
+OpenSSL 3.6 系（現在 3.6.3）をソースからビルドし、バイナリに静的リンクします。OpenSSL 4.0 はまだ使えません（ビルドを行う `openssl-sys` が 3.x のソースにしか対応していないため）。システム側の OpenSSL に依存したくない場合や Windows でのビルドに使用します。
 
 **要件:** Perl 5.10+, Cコンパイラ, (Windows のみ) NASM
 

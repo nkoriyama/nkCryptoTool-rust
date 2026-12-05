@@ -135,6 +135,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **`backend-openssl-vendored` が OpenSSL 4.0 を使っているように見えて、実際は 3.6.3 だった。** `openssl-src` の直接依存は
+  dependabot（#38）で 400（OpenSSL 4.0）に上がっていたが、ビルドを行う `openssl-sys` は 300 系しか受け付けないため、
+  使われない写しが Cargo.lock に増えていただけだった。直接依存を `300.6` に戻し、400 への更新を dependabot で止めた。
+  バイナリの中身は変わらない。README の「3.6.2」も実態に合わせた。
 - **複合 ID での `--prekey-cmd init-identity --tri-id` が失敗していた**。固定鍵を作ってから署名者の種類を記録しようとしたため、
   ML-DSA の旧い保存場所と判定されて拒否されていた。種類を先に記録するようにした。
 - **ML-KEM-512 / 1024 の受信者へ暗号化すると、復号できないファイルができていた。** KeyBundle や keyring の
