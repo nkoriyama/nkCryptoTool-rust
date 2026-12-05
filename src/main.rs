@@ -1901,6 +1901,7 @@ fn load_tri_identity_for_p2p(
 /// with `--tri-id` (credential `NKC2`; the roster then projects composite
 /// fingerprints, the ones a `--tri-id` peer presents in the v4 handshake),
 /// else the ML-DSA-65 `--signing-privkey` (`NKCB`, ephemeral when absent).
+#[cfg(feature = "mls")]
 fn mls_transport_key(
     tri_id: bool,
     keyring_db: Option<&str>,
