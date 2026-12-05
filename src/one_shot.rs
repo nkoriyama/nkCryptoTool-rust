@@ -60,6 +60,10 @@
 //!   salt(16) || nonce(12) || ciphertext_and_tag
 //! ```
 //!
+//! `version` is 1 for an X-Wing (X25519 + ML-KEM-768) recipient and 2 for an
+//! X25519 + ML-KEM-1024 one (PQ diversity Phase 3c): the level of the
+//! recipient's static key, which its prekeys share.
+//!
 //! `prekey_pub` is the recipient's own published (hence public) prekey key;
 //! it is carried because mls-rs's DHKEM mixes the recipient public key into
 //! the KEM context, and the recipient cannot derive it from the stored
@@ -70,7 +74,7 @@ use crate::network::inbox::{self, FetchOutcome};
 use crate::p2p::{P2pEndpoint, PeerAddr, PeerId};
 use crate::prekey::{
     self, recipient_key_schedule, sender_key_schedule, PrekeyError,
-    PrekeyStore, SignedPrekey, MODE_FULL, MODE_STATIC_ONLY, XWING_PK_LEN,
+    PqfsKem, PrekeyStore, SignedPrekey, MODE_FULL, MODE_STATIC_ONLY,
 };
 use crate::strategy::streaming_aead::{aead_decrypt_chunk, aead_encrypt_chunk, V3_NONCE_LEN};
 use crate::ticket::Ticket;
@@ -80,14 +84,34 @@ use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"NKO1";
+/// Envelope sealed to an X-Wing (ML-KEM-768) static key and prekey.
 const VERSION: u8 = 1;
+/// Envelope sealed to an ML-KEM-1024 static key and prekey (PQ diversity
+/// Phase 3c). The version is the recipient's static-key level; it is in the
+/// AAD, and the recipient refuses a version that is not its own level.
+const VERSION_MLKEM1024: u8 = 2;
+
+fn version_for(kem: PqfsKem) -> u8 {
+    match kem {
+        PqfsKem::XWing768 => VERSION,
+        PqfsKem::MlKem1024 => VERSION_MLKEM1024,
+    }
+}
+
+fn kem_for_version(v: u8) -> Option<PqfsKem> {
+    match v {
+        VERSION => Some(PqfsKem::XWing768),
+        VERSION_MLKEM1024 => Some(PqfsKem::MlKem1024),
+        _ => None,
+    }
+}
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = V3_NONCE_LEN; // 12
 const AEAD_ALGO: &str = "AES-256-GCM";
 
 /// Upper bound on a serialized HPKE encapsulation. X-Wing enc is
-/// X25519 (32 B) ‖ ML-KEM-768 ct (1088 B) = 1120 B; the cap rejects bogus
-/// lengths well before allocating.
+/// X25519 (32 B) ‖ ML-KEM-768 ct (1088 B) = 1120 B, the ML-KEM-1024 one
+/// 32 + 1568 = 1600 B; the cap rejects bogus lengths well before allocating.
 const MAX_ENC_LEN: usize = 4 * 1024;
 
 /// Upper bound on a whole envelope, matching the inbox transport cap so a
@@ -152,10 +176,10 @@ pub struct Sealed {
 /// mode). Recomputed identically on open; binding the mode here is
 /// belt-and-suspenders over the domain-separated HKDF `info` that already
 /// makes the two modes' session keys independent.
-fn build_aad(mode: u8, prekey_id: Option<u32>) -> Vec<u8> {
+fn build_aad(version: u8, mode: u8, prekey_id: Option<u32>) -> Vec<u8> {
     let mut aad = Vec::with_capacity(MAGIC.len() + 1 + 1 + 4);
     aad.extend_from_slice(MAGIC);
-    aad.push(VERSION);
+    aad.push(version);
     aad.push(mode);
     if let Some(id) = prekey_id {
         aad.extend_from_slice(&id.to_be_bytes());
@@ -176,15 +200,20 @@ pub fn seal(
     OsRng.fill_bytes(&mut salt);
     let sched = sender_key_schedule(static_pk, prekey.map(|(_, pk)| pk), &salt)?;
     let prekey_id = prekey.map(|(id, _)| id);
+    // `sender_key_schedule` accepted the key, so its level is known.
+    let version = version_for(
+        PqfsKem::of_pk_len(static_pk.as_ref().len())
+            .ok_or_else(|| OneShotError::Format("static key level".into()))?,
+    );
 
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
-    let aad = build_aad(sched.mode, prekey_id);
+    let aad = build_aad(version, sched.mode, prekey_id);
     let ct = aead_encrypt_chunk(AEAD_ALGO, sched.session_key.as_slice(), &nonce, &aad, payload)?;
 
     let mut env = Vec::new();
     env.extend_from_slice(MAGIC);
-    env.push(VERSION);
+    env.push(version);
     env.push(sched.mode);
     if sched.mode == MODE_FULL {
         let (id, pk) = prekey.expect("full mode implies a prekey");
@@ -252,6 +281,7 @@ pub async fn seal_via_inbox(
 }
 
 struct Parsed {
+    version: u8,
     mode: u8,
     prekey_id: Option<u32>,
     prekey_pub: Option<Vec<u8>>,
@@ -285,10 +315,21 @@ pub fn open(
     profile: FsProfile,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let p = parse(envelope)?;
+    // The envelope must be sealed at our static key's level. (A mismatch
+    // would fail the key schedule anyway; this names the reason.)
+    let ours = PqfsKem::of_pk_len(static_pk.as_ref().len())
+        .ok_or_else(|| OneShotError::Format("our static key has an unknown length".into()))?;
+    if kem_for_version(p.version) != Some(ours) {
+        return Err(OneShotError::Format(format!(
+            "envelope version {} is not for our {} static key",
+            p.version,
+            ours.name()
+        )));
+    }
     if profile == FsProfile::StrictPqFs && p.mode == MODE_STATIC_ONLY {
         return Err(OneShotError::DowngradeRejected);
     }
-    let aad = build_aad(p.mode, p.prekey_id);
+    let aad = build_aad(p.version, p.mode, p.prekey_id);
 
     let session_key = match p.mode {
         // Replay note (audit L5): static-only has no per-message prekey to
@@ -447,8 +488,11 @@ pub fn generate_and_store(
     count: u32,
 ) -> Result<Vec<Vec<u8>>> {
     store.check_signer_kind(signer.kind())?;
+    // Prekeys are at the level of the store's static key (a store set up
+    // before Phase 3c, or without one yet, is X-Wing).
+    let kem = store.static_kem()?.unwrap_or(PqfsKem::XWing768);
     let start = store.reserve_ids(count)?;
-    let batch = prekey::generate_with(count, start, signer)?;
+    let batch = prekey::generate_with_kem(count, start, signer, kem)?;
     let mut bundle = Vec::with_capacity(batch.len());
     for g in &batch {
         store.insert(g.signed.prekey_id, g.xwing_priv.as_ref())?;
@@ -530,8 +574,24 @@ const MAX_BUNDLE_SIG_LEN: usize = 8 * 1024;
 /// components (Offline profile). The magic stays `NKB1`; the version byte
 /// tells them apart, and v1-only parsers reject v2 as unsupported.
 const BUNDLE_VERSION_TRI: u8 = 2;
-/// Composite identity suite: Ed25519 + ML-DSA-87 + SLH-DSA-SHA2-128s.
+/// Composite identity suite: Ed25519 + ML-DSA-87 + SLH-DSA-SHA2-128s, with
+/// an X-Wing (X25519 + ML-KEM-768) static key.
 const BUNDLE_SUITE_TRI_V1: u8 = 0x01;
+/// The same composite identity with an X25519 + ML-KEM-1024 static key (PQ
+/// diversity Phase 3c). The suite byte is inside the self-signed region, so
+/// the static key's level cannot be swapped. Parsers before Phase 3c reject
+/// it as an unknown suite.
+const BUNDLE_SUITE_TRI_MLKEM1024: u8 = 0x02;
+
+fn bundle_suite_kem(suite: u8) -> Option<PqfsKem> {
+    match suite {
+        BUNDLE_SUITE_TRI_V1 => Some(PqfsKem::XWing768),
+        BUNDLE_SUITE_TRI_MLKEM1024 => Some(PqfsKem::MlKem1024),
+        _ => None,
+    }
+}
+
+const XWING_PK_LEN: usize = prekey::XWING_PK_LEN;
 /// Usage label of the v2 self-signature (distinct from every other
 /// composite usage).
 const BUNDLE_USAGE_V2: &[u8] = b"nkct-recipient-bundle-v2";
@@ -576,7 +636,8 @@ impl RecipientBundle {
         let static_pk = static_xwing_pub.as_ref();
         if static_pk.len() != XWING_PK_LEN {
             return Err(OneShotError::Bundle(format!(
-                "static X-Wing pub is {} B, expected {XWING_PK_LEN}",
+                "static X-Wing pub is {} B, expected {XWING_PK_LEN} (an ML-KEM-1024 static \
+                 key needs the composite identity bundle, --tri-id)",
                 static_pk.len()
             )));
         }
@@ -619,12 +680,16 @@ impl RecipientBundle {
         inbox_ticket: &str,
     ) -> Result<Vec<u8>> {
         let static_pk = static_xwing_pub.as_ref();
-        if static_pk.len() != XWING_PK_LEN {
-            return Err(OneShotError::Bundle(format!(
-                "static X-Wing pub is {} B, expected {XWING_PK_LEN}",
-                static_pk.len()
-            )));
-        }
+        let suite = match PqfsKem::of_pk_len(static_pk.len()) {
+            Some(PqfsKem::XWing768) => BUNDLE_SUITE_TRI_V1,
+            Some(PqfsKem::MlKem1024) => BUNDLE_SUITE_TRI_MLKEM1024,
+            None => {
+                return Err(OneShotError::Bundle(format!(
+                    "static pub is {} B, neither X-Wing nor ML-KEM-1024",
+                    static_pk.len()
+                )))
+            }
+        };
         if inbox_ticket.is_empty() || inbox_ticket.len() > MAX_TICKET_LEN {
             return Err(OneShotError::Bundle(format!(
                 "inbox ticket is {} B, out of range 1..={MAX_TICKET_LEN}",
@@ -632,10 +697,10 @@ impl RecipientBundle {
             )));
         }
         let pk = owner.public().encode();
-        let mut p = Vec::with_capacity(4 + 1 + 1 + 4 + pk.len() + XWING_PK_LEN + 32 + 2 + inbox_ticket.len());
+        let mut p = Vec::with_capacity(4 + 1 + 1 + 4 + pk.len() + static_pk.len() + 32 + 2 + inbox_ticket.len());
         p.extend_from_slice(BUNDLE_MAGIC);
         p.push(BUNDLE_VERSION_TRI);
-        p.push(BUNDLE_SUITE_TRI_V1);
+        p.push(suite);
         p.extend_from_slice(&(pk.len() as u32).to_le_bytes());
         p.extend_from_slice(&pk);
         p.extend_from_slice(static_pk);
@@ -670,30 +735,30 @@ impl RecipientBundle {
             return Err(OneShotError::Bundle("bad magic".into()));
         }
         let version = take(&mut o, 1)?[0];
-        let identity = match version {
+        let (identity, kem) = match version {
             BUNDLE_VERSION => {
                 let dsa_len = u16::from_le_bytes(take(&mut o, 2)?.try_into().unwrap()) as usize;
                 if dsa_len == 0 || dsa_len > MAX_DSA_PUB_LEN {
                     return Err(OneShotError::Bundle(format!("dsa pub len {dsa_len} out of range")));
                 }
-                prekey::IdentityPub::MlDsa(take(&mut o, dsa_len)?.to_vec())
+                (prekey::IdentityPub::MlDsa(take(&mut o, dsa_len)?.to_vec()), PqfsKem::XWing768)
             }
             BUNDLE_VERSION_TRI => {
                 let suite = take(&mut o, 1)?[0];
-                if suite != BUNDLE_SUITE_TRI_V1 {
-                    return Err(OneShotError::Bundle(format!("unknown identity suite {suite:#04x}")));
-                }
+                let kem = bundle_suite_kem(suite).ok_or_else(|| {
+                    OneShotError::Bundle(format!("unknown identity suite {suite:#04x}"))
+                })?;
                 let len = u32::from_le_bytes(take(&mut o, 4)?.try_into().unwrap()) as usize;
                 if len > MAX_DSA_PUB_LEN {
                     return Err(OneShotError::Bundle(format!("identity len {len} out of range")));
                 }
                 let pk = crate::composite_sig::TriPublicKey::decode(take(&mut o, len)?)
                     .map_err(OneShotError::Crypto)?;
-                prekey::IdentityPub::Composite(pk)
+                (prekey::IdentityPub::Composite(pk), kem)
             }
             other => return Err(OneShotError::Bundle(format!("unsupported version {other}"))),
         };
-        let static_xwing_pub = take(&mut o, XWING_PK_LEN)?.to_vec();
+        let static_xwing_pub = take(&mut o, kem.pk_len())?.to_vec();
         let mut node_id = [0u8; 32];
         node_id.copy_from_slice(take(&mut o, 32)?);
         let ticket_len = u16::from_le_bytes(take(&mut o, 2)?.try_into().unwrap()) as usize;
@@ -898,17 +963,17 @@ fn parse(buf: &[u8]) -> Result<Parsed> {
         return Err(OneShotError::Format("bad magic".into()));
     }
     let version = take(&mut o, 1)?[0];
-    if version != VERSION {
-        return Err(OneShotError::Format(format!("unsupported version {version}")));
-    }
+    let kem = kem_for_version(version)
+        .ok_or_else(|| OneShotError::Format(format!("unsupported version {version}")))?;
     let mode = take(&mut o, 1)?[0];
 
     let (prekey_id, prekey_pub) = if mode == MODE_FULL {
         let id = u32::from_be_bytes(take(&mut o, 4)?.try_into().unwrap());
         let pub_len = u32::from_le_bytes(take(&mut o, 4)?.try_into().unwrap()) as usize;
-        if pub_len != XWING_PK_LEN {
+        if pub_len != kem.pk_len() {
             return Err(OneShotError::Format(format!(
-                "prekey pub is {pub_len} B, expected {XWING_PK_LEN}"
+                "prekey pub is {pub_len} B, expected {} for envelope version {version}",
+                kem.pk_len()
             )));
         }
         (Some(id), Some(take(&mut o, pub_len)?.to_vec()))
@@ -926,6 +991,7 @@ fn parse(buf: &[u8]) -> Result<Parsed> {
     let ct = buf[o..].to_vec();
 
     Ok(Parsed {
+        version,
         mode,
         prekey_id,
         prekey_pub,
@@ -1093,6 +1159,101 @@ mod tests {
                 .unwrap();
         assert_eq!(opened.as_slice(), msg);
         task.abort();
+    }
+
+    /// Phase 3c: a store set up with an ML-KEM-1024 static key stocks
+    /// ML-KEM-1024 prekeys (within the relay's per-prekey limit), its bundle
+    /// is v2 suite 0x02, and an envelope sealed through the inbox is NKO1
+    /// version 2 and opens — full mode, then static-only after depletion.
+    #[tokio::test]
+    async fn mlkem1024_store_roundtrip_via_inbox() {
+        let net = MockNetwork::new();
+        let dir = tempdir().unwrap();
+        let r = make_recipient(dir.path());
+        // As `prekey init` does: record the signer kind, then the static key.
+        r.store.check_signer_kind(prekey::SIGNER_KIND_COMPOSITE).unwrap();
+        let static_pk = r.store.generate_identity_with(PqfsKem::MlKem1024).unwrap();
+        assert_eq!(static_pk.as_ref().len(), prekey::MLKEM1024_PK_LEN);
+        assert_eq!(r.store.static_kem().unwrap(), Some(PqfsKem::MlKem1024));
+        let (static_sk, _) = r.store.load_identity().unwrap().unwrap();
+        let (task, srv) = spawn_inbox(&net, dir.path()).await;
+        let tri = composite();
+
+        let wire = RecipientBundle::build_signed_tri(tri, &static_pk, r.peer_id.to_bytes(), "nkct1T").unwrap();
+        assert_eq!(wire[5], BUNDLE_SUITE_TRI_MLKEM1024);
+        let bundle = RecipientBundle::parse_and_verify(&wire).unwrap();
+        assert_eq!(bundle.static_pk(), static_pk);
+
+        let recipient_ep =
+            Arc::new(net.register(r.peer_id, vec![P2pProtocol(ALPN_INBOX)])) as Arc<dyn P2pEndpoint>;
+        let prekeys = generate_and_store(&r.store, &prekey::PrekeySigner::Composite(tri), 1).unwrap();
+        let (sp, _) = SignedPrekey::from_bytes(&prekeys[0]).unwrap();
+        assert_eq!(sp.xwing_pub.len(), prekey::MLKEM1024_PK_LEN);
+        assert!(prekeys[0].len() <= inbox::MAX_PREKEY_BLOB, "{} B over the relay limit", prekeys[0].len());
+        inbox::publish_prekeys(recipient_ep.as_ref(), &srv, &prekeys).await.unwrap();
+
+        let sender =
+            Arc::new(net.register(PeerId::new([1u8; 32]), vec![P2pProtocol(ALPN_INBOX)]))
+                as Arc<dyn P2pEndpoint>;
+        for (msg, want_mode) in [(&b"first"[..], MODE_FULL), (&b"second"[..], MODE_STATIC_ONLY)] {
+            let sealed = seal_via_inbox(
+                sender.as_ref(), &srv, r.peer_id, &bundle.identity, &bundle.static_pk(), msg,
+                FsProfile::DefaultFallback,
+            )
+            .await
+            .unwrap();
+            assert_eq!(sealed.mode, want_mode);
+            assert_eq!(sealed.envelope[4], VERSION_MLKEM1024);
+            let opened =
+                open(&static_sk, &static_pk, &r.store, &sealed.envelope, FsProfile::DefaultFallback).unwrap();
+            assert_eq!(opened.as_slice(), msg);
+        }
+        task.abort();
+    }
+
+    /// Levels never mix: an envelope version that is not the recipient's
+    /// static level is refused by name, a prekey of the other level is
+    /// refused by the key schedule, and the version byte is authenticated.
+    #[test]
+    fn kem_levels_do_not_mix() {
+        let dir = tempdir().unwrap();
+        let r = make_recipient(dir.path()); // X-Wing static key
+        let s1024 = PrekeyStore::open(&dir.path().join("p1024.db"), &[0x44u8; 32]).unwrap();
+        let pk1024 = s1024.generate_identity_with(PqfsKem::MlKem1024).unwrap();
+        let (sk1024, _) = s1024.load_identity().unwrap().unwrap();
+
+        // A version-2 envelope offered to an X-Wing recipient.
+        let sealed = seal(&pk1024, None, b"m").unwrap();
+        assert_eq!(sealed.envelope[4], VERSION_MLKEM1024);
+        let err = open(&r.static_sk, &r.static_pk, &r.store, &sealed.envelope, FsProfile::DefaultFallback)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not for our"), "{err}");
+        // Relabelled as version 1 it still fails (AAD and key schedule).
+        let mut relabel = sealed.envelope.clone();
+        relabel[4] = VERSION;
+        assert!(open(&r.static_sk, &r.static_pk, &r.store, &relabel, FsProfile::DefaultFallback).is_err());
+        assert!(open(&sk1024, &pk1024, &s1024, &relabel, FsProfile::DefaultFallback).is_err());
+        // The right recipient opens the original.
+        assert_eq!(
+            open(&sk1024, &pk1024, &s1024, &sealed.envelope, FsProfile::DefaultFallback).unwrap().as_slice(),
+            b"m"
+        );
+
+        // An X-Wing prekey with an ML-KEM-1024 static key: refused.
+        let (_, xw_prekey) = build_at_rest_suite().unwrap().kem_generate().unwrap();
+        let err = seal(&pk1024, Some((1, &xw_prekey)), b"m").unwrap_err().to_string();
+        assert!(err.contains("prekey is"), "{err}");
+
+        // The ML-DSA (v1) bundle carries only an X-Wing static key.
+        let err = RecipientBundle::build_signed(&r.dsa_priv, &pk1024, [5u8; 32], "nkct1T")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--tri-id"), "{err}");
+        // Flipping the v2 suite byte breaks the self-signature (or the parse).
+        let mut wire = RecipientBundle::build_signed_tri(composite(), &pk1024, [5u8; 32], "nkct1T").unwrap();
+        wire[5] = BUNDLE_SUITE_TRI_V1;
+        assert!(RecipientBundle::parse_and_verify(&wire).is_err());
     }
 
     /// A sender holding a composite bundle refuses prekeys signed by the

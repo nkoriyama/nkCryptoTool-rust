@@ -29,7 +29,9 @@
 //! The blended key schedule (double encapsulation static ‖ prekey) and
 //! the inbox `PUBLISH` / `FETCH` wire ops are phase 2.
 
-use crate::group::crypto_adapter::build_at_rest_suite;
+use crate::group::crypto_adapter::{
+    build_at_rest_suite, build_at_rest_suite_1024, HybridCipherSuiteProvider, HybridSuite,
+};
 use crate::group::redb_storage::RedbPrekeyStore;
 use mls_rs::CipherSuiteProvider;
 use mls_rs_core::crypto::{HpkeContextR, HpkeContextS, HpkePublicKey, HpkeSecretKey};
@@ -41,6 +43,72 @@ use zeroize::Zeroizing;
 pub const XWING_PK_LEN: usize = 32 + 1184;
 /// X-Wing secret key length: X25519 (32 B) ‖ ML-KEM-768 decap key (2400 B).
 pub const XWING_SK_LEN: usize = 32 + 2400;
+/// X25519 (32 B) ‖ ML-KEM-1024 encap key (1568 B).
+pub const MLKEM1024_PK_LEN: usize = 32 + 1568;
+/// X25519 (32 B) ‖ ML-KEM-1024 decap key (3168 B).
+pub const MLKEM1024_SK_LEN: usize = 32 + 3168;
+
+/// The KEM of a PQFS key (static key or prekey). PQ diversity Phase 3c adds
+/// ML-KEM-1024: a store's static key and its prekeys share one level, chosen
+/// when the store is set up (new composite-identity stores get ML-KEM-1024;
+/// ML-DSA-identity stores and stores set up before Phase 3c stay X-Wing).
+///
+/// The level of a key is its length, and every key a sender uses is
+/// authenticated (the static key by the bundle self-signature, a prekey by
+/// its signature), so the level cannot be swapped in transit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqfsKem {
+    /// X25519 + ML-KEM-768, X-Wing combiner (the at-rest suite `0xF102`).
+    XWing768,
+    /// X25519 + ML-KEM-1024 (the at-rest suite `0xF104`).
+    MlKem1024,
+}
+
+impl PqfsKem {
+    pub fn pk_len(self) -> usize {
+        match self {
+            Self::XWing768 => XWING_PK_LEN,
+            Self::MlKem1024 => MLKEM1024_PK_LEN,
+        }
+    }
+
+    pub fn sk_len(self) -> usize {
+        match self {
+            Self::XWing768 => XWING_SK_LEN,
+            Self::MlKem1024 => MLKEM1024_SK_LEN,
+        }
+    }
+
+    /// The level of a public key, by its length.
+    pub fn of_pk_len(len: usize) -> Option<Self> {
+        [Self::XWing768, Self::MlKem1024].into_iter().find(|k| k.pk_len() == len)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::XWing768 => "X25519+ML-KEM-768",
+            Self::MlKem1024 => "X25519+ML-KEM-1024",
+        }
+    }
+
+    pub(crate) fn suite(self) -> Result<HybridCipherSuiteProvider<HybridSuite>> {
+        match self {
+            Self::XWing768 => build_at_rest_suite(),
+            Self::MlKem1024 => build_at_rest_suite_1024(),
+        }
+        .ok_or(PrekeyError::Suite)
+    }
+}
+
+/// The level of `pk`, or an error naming its length.
+fn kem_of(pk: &[u8]) -> Result<PqfsKem> {
+    PqfsKem::of_pk_len(pk.len()).ok_or_else(|| {
+        PrekeyError::Wire(format!(
+            "KEM public key is {} B, neither X-Wing ({XWING_PK_LEN}) nor ML-KEM-1024 ({MLKEM1024_PK_LEN})",
+            pk.len()
+        ))
+    })
+}
 
 /// ML-DSA algorithm that signs prekeys. Matches the identity signing key.
 pub const PREKEY_SIGN_ALGO: &str = "ML-DSA-65";
@@ -141,7 +209,7 @@ pub enum PrekeyError {
     Keygen(String),
     #[error("signing backend: {0}")]
     Sign(#[from] crate::error::CryptoError),
-    #[error("prekey {0}: public key is {1} B, expected {XWING_PK_LEN}")]
+    #[error("prekey {0}: public key is {1} B, expected {XWING_PK_LEN} or {MLKEM1024_PK_LEN}")]
     BadPublicKeyLen(u32, usize),
     #[error("prekey wire format: {0}")]
     Wire(String),
@@ -200,7 +268,7 @@ impl SignedPrekey {
     /// from the sender's verified recipient bundle, never from the prekey,
     /// so a relay cannot pick the weaker check.
     pub fn verify_for(&self, identity: &IdentityPub) -> Result<bool> {
-        if self.xwing_pub.len() != XWING_PK_LEN {
+        if PqfsKem::of_pk_len(self.xwing_pub.len()).is_none() {
             return Err(PrekeyError::BadPublicKeyLen(self.prekey_id, self.xwing_pub.len()));
         }
         let msg = signed_message(&identity.peer_id(), self.prekey_id, &self.xwing_pub);
@@ -242,12 +310,12 @@ impl SignedPrekey {
         };
         let prekey_id = u32::from_be_bytes(take(&mut o, 4)?.try_into().unwrap());
         let pub_len = u32::from_be_bytes(take(&mut o, 4)?.try_into().unwrap()) as usize;
-        // Reject the wrong public-key size up front: a well-formed X-Wing
-        // prekey is always XWING_PK_LEN. `take` already bounds the slice
-        // to the buffer, so this is a value check, not an alloc guard.
-        if pub_len != XWING_PK_LEN {
+        // Reject the wrong public-key size up front: a well-formed prekey
+        // is an X-Wing or an ML-KEM-1024 key. `take` already bounds the
+        // slice to the buffer, so this is a value check, not an alloc guard.
+        if PqfsKem::of_pk_len(pub_len).is_none() {
             return Err(PrekeyError::Wire(format!(
-                "public key is {pub_len} B, expected {XWING_PK_LEN}"
+                "public key is {pub_len} B, expected {XWING_PK_LEN} or {MLKEM1024_PK_LEN}"
             )));
         }
         let xwing_pub = take(&mut o, pub_len)?.to_vec();
@@ -288,7 +356,18 @@ pub fn generate(count: u32, start_id: u32, dsa_priv: &[u8]) -> Result<Vec<Genera
 /// [`generate`] for either kind of identity. The peer id bound into every
 /// signature is that identity's ([`IdentityPub::peer_id`]).
 pub fn generate_with(count: u32, start_id: u32, signer: &PrekeySigner) -> Result<Vec<GeneratedPrekey>> {
-    let suite = build_at_rest_suite().ok_or(PrekeyError::Suite)?;
+    generate_with_kem(count, start_id, signer, PqfsKem::XWing768)
+}
+
+/// [`generate_with`] at the KEM level `kem` (the level of the store's
+/// static key).
+pub fn generate_with_kem(
+    count: u32,
+    start_id: u32,
+    signer: &PrekeySigner,
+    kem: PqfsKem,
+) -> Result<Vec<GeneratedPrekey>> {
+    let suite = kem.suite()?;
     let recipient_peer_id = signer.identity()?.peer_id();
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -299,7 +378,7 @@ pub fn generate_with(count: u32, start_id: u32, signer: &PrekeySigner) -> Result
             .kem_generate()
             .map_err(|e| PrekeyError::Keygen(e.to_string()))?;
         let xwing_pub = pk.as_ref().to_vec();
-        if xwing_pub.len() != XWING_PK_LEN {
+        if xwing_pub.len() != kem.pk_len() {
             return Err(PrekeyError::BadPublicKeyLen(prekey_id, xwing_pub.len()));
         }
         let msg = signed_message(&recipient_peer_id, prekey_id, &xwing_pub);
@@ -440,8 +519,9 @@ impl PrekeyStore {
     /// is a deliberate `delete_identity` + re-`init` rather than a silent
     /// overwrite.
     pub fn store_identity(&self, sk: &HpkeSecretKey, pk: &HpkePublicKey) -> Result<()> {
-        if pk.as_ref().len() != XWING_PK_LEN {
-            return Err(PrekeyError::BadPublicKeyLen(0, pk.as_ref().len()));
+        match PqfsKem::of_pk_len(pk.as_ref().len()) {
+            Some(k) if sk.as_ref().len() == k.sk_len() => {}
+            _ => return Err(PrekeyError::BadPublicKeyLen(0, pk.as_ref().len())),
         }
         self.store.store_identity(sk.as_ref(), pk.as_ref()).map_err(|e| {
             // Preserve the historical "already exists" error shape.
@@ -457,12 +537,27 @@ impl PrekeyStore {
     /// return the public half for inclusion in a recipient bundle. Convenience
     /// over [`store_identity`](Self::store_identity); same one-shot semantics.
     pub fn generate_identity(&self) -> Result<HpkePublicKey> {
-        let suite = build_at_rest_suite().ok_or(PrekeyError::Suite)?;
-        let (sk, pk) = suite
+        self.generate_identity_with(PqfsKem::XWing768)
+    }
+
+    /// [`generate_identity`](Self::generate_identity) at the KEM level
+    /// `kem`. The store's prekeys follow this level.
+    pub fn generate_identity_with(&self, kem: PqfsKem) -> Result<HpkePublicKey> {
+        let (sk, pk) = kem
+            .suite()?
             .kem_generate()
             .map_err(|e| PrekeyError::Keygen(e.to_string()))?;
         self.store_identity(&sk, &pk)?;
         Ok(pk)
+    }
+
+    /// The KEM level of this store's static key (and so of its prekeys), or
+    /// `None` before `init`.
+    pub fn static_kem(&self) -> Result<Option<PqfsKem>> {
+        match self.store.load_identity()? {
+            Some((_, pk)) => Ok(Some(kem_of(&pk)?)),
+            None => Ok(None),
+        }
     }
 
     /// Load the long-term static X-Wing keypair, or `None` if none has been
@@ -543,6 +638,21 @@ const EXPORT_LABEL: &[u8] = b"nkct-pqfs-export-v1";
 const HKDF_INFO_FULL: &str = "nkct-pqfs-session-full-v1";
 const HKDF_INFO_STATIC: &str = "nkct-pqfs-session-static-fallback-v1";
 
+/// A prekey must be at its store's static-key level: the two never mix in
+/// one envelope (a store holds one level, so a mismatch is a bug or a
+/// tampered envelope, refused rather than half-honoured).
+fn same_level(static_kem: PqfsKem, prekey_pk: &[u8]) -> Result<()> {
+    let p = kem_of(prekey_pk)?;
+    if p != static_kem {
+        return Err(PrekeyError::Wire(format!(
+            "prekey is {} but the static key is {}",
+            p.name(),
+            static_kem.name()
+        )));
+    }
+    Ok(())
+}
+
 /// Blend the per-encapsulation HPKE-exported secrets into the final
 /// session key. Full mode requires both secrets; static-only mode uses
 /// just the static one under a distinct `info`.
@@ -593,7 +703,11 @@ pub fn sender_key_schedule(
     prekey_pk: Option<&HpkePublicKey>,
     salt: &[u8],
 ) -> Result<SenderKeySchedule> {
-    let suite = build_at_rest_suite().ok_or(PrekeyError::Suite)?;
+    let kem = kem_of(static_pk.as_ref())?;
+    if let Some(pk) = prekey_pk {
+        same_level(kem, pk.as_ref())?;
+    }
+    let suite = kem.suite()?;
     let (enc_static, ctx_s) = suite
         .hpke_setup_s(static_pk, HPKE_INFO_STATIC)
         .map_err(|e| PrekeyError::Hpke(format!("setup_s static: {e}")))?;
@@ -643,7 +757,11 @@ pub fn recipient_key_schedule(
     prekey: Option<(&HpkeSecretKey, &HpkePublicKey, &[u8])>,
     salt: &[u8],
 ) -> Result<Zeroizing<[u8; SESSION_KEY_LEN]>> {
-    let suite = build_at_rest_suite().ok_or(PrekeyError::Suite)?;
+    let kem = kem_of(static_pk.as_ref())?;
+    if let Some((_, ppk, _)) = prekey {
+        same_level(kem, ppk.as_ref())?;
+    }
+    let suite = kem.suite()?;
     let ctx_rs = suite
         .hpke_setup_r(enc_static, static_sk, static_pk, HPKE_INFO_STATIC)
         .map_err(|e| PrekeyError::Hpke(format!("setup_r static: {e}")))?;

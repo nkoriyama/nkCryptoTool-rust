@@ -3300,7 +3300,9 @@ async fn run_prekey_command(args: Args) -> anyhow::Result<()> {
             // Reserve ids from the persistent monotonic counter so a batch
             // never reuses an id, even after the pool was fully drained.
             let start_id = store.reserve_ids(count)?;
-            let batch = prekey::generate_with(count, start_id, &signer.as_signer())?;
+            // Prekeys follow the level of the store's static key.
+            let kem = store.static_kem()?.unwrap_or(prekey::PqfsKem::XWing768);
+            let batch = prekey::generate_with_kem(count, start_id, &signer.as_signer(), kem)?;
             let mut bundle = Vec::new();
             for g in &batch {
                 store.insert(g.signed.prekey_id, g.xwing_priv.as_ref())?;
@@ -3450,8 +3452,18 @@ async fn run_prekey_init_identity(
     }
     let signer = load_prekey_signer(args, passphrase, "this prekey command")?;
 
-    // Generate + persist the long-term static key.
-    let static_pk = store.generate_identity()?;
+    // Generate + persist the long-term static key. With the composite
+    // identity it is ML-KEM-1024 (bundle v2 suite 0x02); the ML-DSA identity
+    // bundle (v1) carries only an X-Wing key, so it stays X-Wing.
+    let kem = match &signer {
+        PrekeySignerOwned::Composite(_) => nkct::prekey::PqfsKem::MlKem1024,
+        PrekeySignerOwned::MlDsa(_) => nkct::prekey::PqfsKem::XWing768,
+    };
+    // Record the signer kind on the still-empty store first: once the static
+    // key exists, a store without a record is taken to be a pre-composite
+    // (ML-DSA) store, and a composite signer would be refused.
+    store.check_signer_kind(signer.as_signer().kind())?;
+    let static_pk = store.generate_identity_with(kem)?;
 
     // Endpoint first (it mints/loads the persistent node key → our NodeId).
     let endpoint = build_prekey_endpoint(args, node_key_path).await?;
