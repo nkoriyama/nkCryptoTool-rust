@@ -5,7 +5,8 @@
  */
 
 //! Fixed-size parts of the v3 format: the 7-byte header prefix, the chunk
-//! size bound, and the per-chunk nonce and AAD (SPEC §16.3).
+//! size bound, the bounds check and length decoding of every length-prefixed
+//! header field, and the per-chunk nonce and AAD (SPEC §16.3).
 //!
 //! This file is formally verified with Anneal (`verify/anneal/`): the
 //! verifier compiles *this exact file* as a crate of its own and proves, over
@@ -72,4 +73,17 @@ pub fn prefix_ok(prefix: &[u8; 7], strategy: u8) -> bool {
 /// 64 MiB (`V3_MAX_CHUNK_SIZE`).
 pub fn chunk_size_ok(chunk_size: u32) -> bool {
     (chunk_size != 0) & (chunk_size <= 67_108_864)
+}
+
+/// Whether a length-prefixed header field starting at `pos` fits in
+/// `data_len` bytes: its 4-byte length, then `len` bytes of content. Computed
+/// in `u128`, so it cannot overflow whatever `usize` is.
+pub fn field_fits(pos: usize, len: u32, data_len: usize) -> bool {
+    (pos as u128) + 4 + (len as u128) <= (data_len as u128)
+}
+
+/// A little-endian `u32`, the encoding of every length and the chunk size in
+/// a v3 header.
+pub fn u32_from_le(bytes: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*bytes)
 }

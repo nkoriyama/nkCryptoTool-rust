@@ -473,23 +473,7 @@ impl CryptoStrategy for PqcStrategy {
         let mut pos = 7;
 
         let read_string = |p: &mut usize| -> Result<String> {
-            if data.len() < *p + 4 {
-                return Err(CryptoError::FileRead(
-                    "Incomplete string header".to_string(),
-                ));
-            }
-            let len = u32::from_le_bytes(
-                data[*p..*p + 4]
-                    .try_into()
-                    .map_err(|_| CryptoError::FileRead("Invalid length".to_string()))?,
-            ) as usize;
-            *p += 4;
-            if data.len() < *p + len {
-                return Err(CryptoError::FileRead("Incomplete string data".to_string()));
-            }
-            let s = String::from_utf8_lossy(&data[*p..*p + len]).to_string();
-            *p += len;
-            Ok(s)
+            Ok(String::from_utf8_lossy(v3::read_field(data, p, "string")?).to_string())
         };
 
         // Same gate as the NKCT v3 encryption header: reject at the parse
@@ -563,41 +547,11 @@ impl CryptoStrategy for PqcStrategy {
         let mut pos = v3::V3_HEADER_PREFIX_LEN;
 
         let read_string = |p: &mut usize| -> Result<String> {
-            if data.len() < *p + 4 {
-                return Err(CryptoError::FileRead(
-                    "Incomplete string header".to_string(),
-                ));
-            }
-            let len = u32::from_le_bytes(
-                data[*p..*p + 4]
-                    .try_into()
-                    .map_err(|_| CryptoError::FileRead("Invalid length".to_string()))?,
-            ) as usize;
-            *p += 4;
-            if data.len() < *p + len {
-                return Err(CryptoError::FileRead("Incomplete string data".to_string()));
-            }
-            let s = String::from_utf8_lossy(&data[*p..*p + len]).to_string();
-            *p += len;
-            Ok(s)
+            Ok(String::from_utf8_lossy(v3::read_field(data, p, "string")?).to_string())
         };
 
         let read_vec = |p: &mut usize| -> Result<Vec<u8>> {
-            if data.len() < *p + 4 {
-                return Err(CryptoError::FileRead("Incomplete vec header".to_string()));
-            }
-            let len = u32::from_le_bytes(
-                data[*p..*p + 4]
-                    .try_into()
-                    .map_err(|_| CryptoError::FileRead("Invalid length".to_string()))?,
-            ) as usize;
-            *p += 4;
-            if data.len() < *p + len {
-                return Err(CryptoError::FileRead("Incomplete vec data".to_string()));
-            }
-            let v = data[*p..*p + len].to_vec();
-            *p += len;
-            Ok(v)
+            Ok(v3::read_field(data, p, "field")?.to_vec())
         };
 
         self.kem_algo = read_string(&mut pos)?;
@@ -613,17 +567,7 @@ impl CryptoStrategy for PqcStrategy {
         v3::validate_algo_name("aead_algo", &self.aead_algo)?;
 
         // v3 trailer: chunk_size (u32).
-        if data.len() < pos + 4 {
-            return Err(CryptoError::FileRead(
-                "v3 header missing chunk_size".to_string(),
-            ));
-        }
-        self.chunk_size = u32::from_le_bytes(
-            data[pos..pos + 4]
-                .try_into()
-                .map_err(|_| CryptoError::FileRead("Invalid chunk_size".to_string()))?,
-        );
-        pos += 4;
+        self.chunk_size = v3::read_u32_le(data, &mut pos, "chunk_size")?;
         // Bound before anything sizes a buffer from it: this field is
         // attacker-controlled and is read before any AEAD tag is verified.
         v3::validate_chunk_size(self.chunk_size)?;

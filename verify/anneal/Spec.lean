@@ -29,6 +29,9 @@ abbrev T8 : MirTy := .array (.int .i8 false) 8
 /-- `[u8; 16]`, the file session id. -/
 abbrev T16 : MirTy := .array (.int .i8 false) 16
 
+/-- `[u8; 4]`, a little-endian u32. -/
+abbrev T4 : MirTy := .array (.int .i8 false) 4
+
 /-- `[u8; 7]`, the header prefix. -/
 abbrev T7 : MirTy := .array (.int .i8 false) 7
 
@@ -123,9 +126,48 @@ def chunkSizePost (p : Program) : Prop :=
             BehaviorV2 (entryProgForBody p 4) q (.returned ⟨.bool r, q.callerMem⟩)
       | _ => False
 
+/-- `field_fits(pos, len, data_len)`: never panics; returns a bool that is
+    true exactly when `pos + 4 + len ≤ data_len`, computed over the naturals,
+    so with no overflow at any width. -/
+def fieldFitsPost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 5 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [.scalar pos, .scalar len, .scalar dataLen] =>
+        ∃ r, (r = true ↔ pos.bits.toNat + 4 + len.bits.toNat ≤ dataLen.bits.toNat) ∧
+          SatisfiesPostV2 (entryProgForBody p 5) q
+              (fun o => o = .returned ⟨.bool r, q.callerMem⟩) ∧
+            BehaviorV2 (entryProgForBody p 5) q (.returned ⟨.bool r, q.callerMem⟩)
+      | _ => False
+
+/-- `u32_from_le(&bytes)`: the 4 bytes behind the reference are readable,
+    and the call returns, without panicking,
+    `b0 + 256·b1 + 65536·b2 + 16777216·b3`. -/
+def u32FromLePost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 6 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [.ptr pv] =>
+        ∃ aid b0 b1 b2 b3, pv.allocId = some aid ∧
+          loadIndirectV2 (entryMemoryWithCaller q.callerMem) T4 ⟨aid, pv.offsetBytes.toNat⟩ =
+            .ok (some (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩,
+              .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩])) ∧
+          SatisfiesPostV2 (entryProgForBody p 6) q
+              (fun o => o = .returned ⟨.scalar ⟨.i32, false, BitVec.ofNat 128
+                (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩, q.callerMem⟩) ∧
+            BehaviorV2 (entryProgForBody p 6) q
+              (.returned ⟨.scalar ⟨.i32, false, BitVec.ofNat 128
+                (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩, q.callerMem⟩)
+      | _ => False
+
 def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
-    noncePost p ∧ aadPost p ∧ encodePost p ∧ prefixOkPost p ∧ chunkSizePost p⟩
+    noncePost p ∧ aadPost p ∧ encodePost p ∧ prefixOkPost p ∧ chunkSizePost p ∧
+      fieldFitsPost p ∧ u32FromLePost p⟩
 
 end Spec
 

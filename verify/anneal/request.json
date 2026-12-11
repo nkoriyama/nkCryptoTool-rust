@@ -16,7 +16,9 @@
       "build_aad",
       "encode_prefix",
       "prefix_ok",
-      "chunk_size_ok"
+      "chunk_size_ok",
+      "field_fits",
+      "u32_from_le"
     ]
   },
   "proof": {

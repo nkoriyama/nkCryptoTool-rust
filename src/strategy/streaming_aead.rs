@@ -50,7 +50,7 @@ pub const V3_HEADER_PREFIX_LEN: usize = 7;
 // `verify/anneal/`). It spells the lengths and the chunk size bound as
 // literals; these assertions tie them to the constants.
 pub use super::v3_layout::{build_aad, build_nonce, encode_prefix};
-use super::v3_layout::{chunk_size_ok, prefix_ok};
+use super::v3_layout::{chunk_size_ok, field_fits, prefix_ok, u32_from_le};
 const _: () = assert!(V3_HEADER_PREFIX_LEN == 7);
 const _: () = assert!(V3_NONCE_PREFIX_LEN == 8);
 const _: () = assert!(V3_NONCE_LEN == 12);
@@ -116,6 +116,42 @@ pub fn check_header_prefix(data: &[u8], strategy: u8) -> Result<()> {
     } else {
         "Strategy mismatch".to_string()
     }))
+}
+
+fn truncated(what: &str) -> CryptoError {
+    CryptoError::FileRead(format!("v3 header: truncated {what}"))
+}
+
+/// Read the little-endian `u32` at `*pos` and move past it.
+pub fn read_u32_le(data: &[u8], pos: &mut usize, what: &str) -> Result<u32> {
+    let bytes: &[u8; 4] = data
+        .get(*pos..)
+        .and_then(<[u8]>::first_chunk)
+        .ok_or_else(|| truncated(what))?;
+    *pos += 4;
+    Ok(u32_from_le(bytes))
+}
+
+/// Read the length-prefixed field at `*pos` (a little-endian `u32` length,
+/// then that many bytes) and move past it.
+///
+/// Whether the field fits is decided by `v3_layout::field_fits`, which is
+/// verified to return `pos + 4 + len <= data.len()` over the naturals. Given
+/// that, neither sum below overflows and the slice is in bounds.
+pub fn read_field<'a>(data: &'a [u8], pos: &mut usize, what: &str) -> Result<&'a [u8]> {
+    let start = *pos;
+    let len = data
+        .get(start..)
+        .and_then(<[u8]>::first_chunk)
+        .map(u32_from_le)
+        .ok_or_else(|| truncated(&format!("{what} length")))?;
+    if !field_fits(start, len, data.len()) {
+        return Err(truncated(what));
+    }
+    let body = start + 4;
+    let end = body + len as usize;
+    *pos = end;
+    Ok(&data[body..end])
 }
 
 /// Reject an algorithm-name string from a v3 header that is not a plausible
@@ -563,6 +599,92 @@ mod tests {
                     s.deserialize_header(&full[..len]).is_err(),
                     "strategy {st} accepted a {len}-byte header"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn read_field_takes_exactly_the_declared_bytes() {
+        let mut d = 3u32.to_le_bytes().to_vec();
+        d.extend_from_slice(b"abc");
+        let mut p = 0;
+        assert_eq!(read_field(&d, &mut p, "x").unwrap(), b"abc");
+        assert_eq!(p, 7);
+        // One byte short of the declared length, or of the length itself.
+        for cut in 0..d.len() {
+            let mut p = 0;
+            assert!(read_field(&d[..cut], &mut p, "x").is_err(), "{cut}");
+            assert_eq!(p, 0, "pos moved on error");
+        }
+        // A length far beyond the data, and starting positions past the end,
+        // including ones where `pos + 4 + len` would overflow a usize.
+        let mut huge = u32::MAX.to_le_bytes().to_vec();
+        huge.push(0);
+        assert!(read_field(&huge, &mut 0, "x").is_err());
+        for start in [d.len(), d.len() + 1, usize::MAX - 3, usize::MAX] {
+            let mut p = start;
+            assert!(read_field(&d, &mut p, "x").is_err(), "{start}");
+        }
+    }
+
+    #[test]
+    fn read_u32_le_is_little_endian_and_bounded() {
+        let d = [1u8, 2, 3, 4, 5];
+        let mut p = 0;
+        assert_eq!(read_u32_le(&d, &mut p, "x").unwrap(), 0x0403_0201);
+        assert_eq!(p, 4);
+        for start in [2, 5, 6, usize::MAX] {
+            let mut p = start;
+            assert!(read_u32_le(&d, &mut p, "x").is_err(), "{start}");
+        }
+    }
+
+    fn lp(h: &mut Vec<u8>, v: &[u8]) {
+        h.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        h.extend_from_slice(v);
+    }
+
+    fn ecc_header() -> Vec<u8> {
+        let mut h = encode_prefix(StrategyType::ECC as u8).to_vec();
+        for f in [&b"prime256v1"[..], b"SHA3-256", &[4u8; 65], &[1u8; 16], &[2u8; 12], b"AES-256-GCM"] {
+            lp(&mut h, f);
+        }
+        h.extend_from_slice(&V3_DEFAULT_CHUNK_SIZE.to_le_bytes());
+        h
+    }
+
+    fn pqc_header() -> Vec<u8> {
+        let mut h = encode_prefix(StrategyType::PQC as u8).to_vec();
+        for f in [&b"ML-KEM-768"[..], b"ML-DSA-65", &[3u8; 1088], &[1u8; 16], &[2u8; 12], b"AES-256-GCM"] {
+            lp(&mut h, f);
+        }
+        h.extend_from_slice(&V3_DEFAULT_CHUNK_SIZE.to_le_bytes());
+        h
+    }
+
+    fn hybrid_header() -> Vec<u8> {
+        let mut h = encode_prefix(StrategyType::Hybrid as u8).to_vec();
+        lp(&mut h, &ecc_header());
+        lp(&mut h, &pqc_header());
+        h.extend_from_slice(&V3_DEFAULT_CHUNK_SIZE.to_le_bytes());
+        h
+    }
+
+    /// The length-prefixed fields are read through `read_field`, whose bounds
+    /// decision is verified; the slicing around it is not. Cut a valid header
+    /// at every length: each strategy must parse the whole header to its
+    /// exact end, and report an error, never panic, for every shorter one.
+    #[test]
+    fn every_truncation_of_a_valid_header_is_an_error() {
+        let cases: Vec<(Box<dyn CryptoStrategy>, Vec<u8>)> = vec![
+            (Box::new(crate::strategy::ecc::EccStrategy::new()), ecc_header()),
+            (Box::new(crate::strategy::pqc::PqcStrategy::new()), pqc_header()),
+            (Box::new(crate::strategy::hybrid::HybridStrategy::new()), hybrid_header()),
+        ];
+        for (mut s, h) in cases {
+            assert_eq!(s.deserialize_header(&h).unwrap(), h.len());
+            for cut in 0..h.len() {
+                assert!(s.deserialize_header(&h[..cut]).is_err(), "cut at {cut} of {}", h.len());
             }
         }
     }
