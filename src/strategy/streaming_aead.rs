@@ -41,10 +41,17 @@ pub const V3_FLAG_FINAL: u8 = 0x01;
 /// session id (16) || counter (4, BE) || flags (1).
 pub const V3_AAD_LEN: usize = V3_SESSION_ID_LEN + V3_COUNTER_LEN + 1; // 21 bytes
 
-// The nonce and AAD builders live in `v3_layout`, a dependency-free file that
-// is formally verified on its own (see that file and `verify/anneal/`). It
-// spells the lengths as literals; these assertions tie them to the constants.
-pub use super::v3_layout::{build_aad, build_nonce};
+/// "NKCT" (4) || version u16 LE (2) || strategy (1), at the start of every v3
+/// header.
+pub const V3_HEADER_PREFIX_LEN: usize = 7;
+
+// The fixed-size parts of the format live in `v3_layout`, a dependency-free
+// file that is formally verified on its own (see that file and
+// `verify/anneal/`). It spells the lengths and the chunk size bound as
+// literals; these assertions tie them to the constants.
+pub use super::v3_layout::{build_aad, build_nonce, encode_prefix};
+use super::v3_layout::{chunk_size_ok, prefix_ok};
+const _: () = assert!(V3_HEADER_PREFIX_LEN == 7);
 const _: () = assert!(V3_NONCE_PREFIX_LEN == 8);
 const _: () = assert!(V3_NONCE_LEN == 12);
 const _: () = assert!(V3_SESSION_ID_LEN == 16);
@@ -61,6 +68,7 @@ pub const V3_DEFAULT_CHUNK_SIZE: u32 = 1024 * 1024;
 /// the error path. Bounding it at parse time keeps the worst case proportional
 /// to a legitimate producer's choice instead of to `u32::MAX`.
 pub const V3_MAX_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
+const _: () = assert!(V3_MAX_CHUNK_SIZE == 67_108_864);
 
 /// Longest algorithm-name string accepted from a v3 header.
 const V3_MAX_ALGO_NAME_LEN: usize = 64;
@@ -75,18 +83,39 @@ pub const V3_INFO_NONCE_PREFIX: &[u8] = b"nkct-v3-nonce-prefix";
 /// used to size any buffer — since everything downstream of the parser treats
 /// it as trusted.
 pub fn validate_chunk_size(chunk_size: u32) -> Result<()> {
-    if chunk_size == 0 {
-        return Err(CryptoError::FileRead(
-            "v3 chunk_size must be > 0".to_string(),
-        ));
+    if chunk_size_ok(chunk_size) {
+        return Ok(());
     }
-    if chunk_size > V3_MAX_CHUNK_SIZE {
-        return Err(CryptoError::FileRead(format!(
+    Err(CryptoError::FileRead(if chunk_size == 0 {
+        "v3 chunk_size must be > 0".to_string()
+    } else {
+        format!(
             "v3 chunk_size {} exceeds the {} byte maximum",
             chunk_size, V3_MAX_CHUNK_SIZE
-        )));
+        )
+    }))
+}
+
+/// Check the fixed 7-byte prefix of a v3 header: the magic, version 3, and
+/// the strategy byte the caller expects.
+///
+/// Whether the prefix is accepted is decided by `v3_layout::prefix_ok`, which
+/// is verified to accept exactly `encode_prefix(strategy)`. The code after it
+/// only picks which error message to report.
+pub fn check_header_prefix(data: &[u8], strategy: u8) -> Result<()> {
+    let prefix: &[u8; V3_HEADER_PREFIX_LEN] = data
+        .first_chunk()
+        .ok_or_else(|| CryptoError::FileRead("Header too short".to_string()))?;
+    if prefix_ok(prefix, strategy) {
+        return Ok(());
     }
-    Ok(())
+    Err(CryptoError::FileRead(if prefix[..4] != *b"NKCT" {
+        "Invalid magic".to_string()
+    } else if prefix[4..6] != 3u16.to_le_bytes() {
+        "legacy v1/v2 file format is no longer supported; decrypt it with an older nkCryptoTool release and re-encrypt".to_string()
+    } else {
+        "Strategy mismatch".to_string()
+    }))
 }
 
 /// Reject an algorithm-name string from a v3 header that is not a plausible
@@ -479,6 +508,81 @@ pub fn hkdf_expand(prk_secret: &[u8], salt: &[u8], info: &[u8], out_len: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strategy::{CryptoStrategy, StrategyType};
+
+    /// Every strategy that parses a v3 header, with its strategy byte.
+    fn strategies() -> Vec<(Box<dyn CryptoStrategy>, u8)> {
+        let mut v: Vec<(Box<dyn CryptoStrategy>, u8)> = vec![
+            (Box::new(crate::strategy::ecc::EccStrategy::new()), StrategyType::ECC as u8),
+            (Box::new(crate::strategy::pqc::PqcStrategy::new()), StrategyType::PQC as u8),
+            (Box::new(crate::strategy::hybrid::HybridStrategy::new()), StrategyType::Hybrid as u8),
+        ];
+        #[cfg(feature = "experimental-hqc")]
+        v.push((Box::new(crate::strategy::multi::MultiStrategy::new()), StrategyType::Multi as u8));
+        v
+    }
+
+    fn err_text<T>(r: Result<T>) -> String {
+        match r {
+            Ok(_) => panic!("accepted"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn header_prefix_accepts_exactly_what_the_encoder_writes() {
+        for (_, st) in strategies() {
+            let p = encode_prefix(st);
+            assert_eq!(&p[..4], b"NKCT");
+            assert_eq!(p[4..6], 3u16.to_le_bytes());
+            assert_eq!(p[6], st);
+            assert!(check_header_prefix(&p, st).is_ok());
+            for other in [0u8, 1, 2, 3, 4, 0xff].into_iter().filter(|&o| o != st) {
+                assert!(err_text(check_header_prefix(&p, other)).contains("Strategy mismatch"));
+            }
+            let mut bad = p;
+            bad[0] ^= 1;
+            assert!(err_text(check_header_prefix(&bad, st)).contains("Invalid magic"));
+            let mut old = p;
+            old[4] = 2;
+            assert!(err_text(check_header_prefix(&old, st)).contains("legacy v1/v2"));
+        }
+    }
+
+    /// The prefix check takes `&[u8; 7]` from the header slice with
+    /// `first_chunk`, which the formal proof does not cover. Every length
+    /// short of the prefix (and, for multi, of the entry count after it) must
+    /// be an error from every strategy, not a panic.
+    #[test]
+    fn every_strategy_rejects_a_header_shorter_than_its_fixed_part() {
+        for (mut s, st) in strategies() {
+            let mut full = encode_prefix(st).to_vec();
+            full.push(0);
+            for len in 0..=full.len() {
+                assert!(
+                    s.deserialize_header(&full[..len]).is_err(),
+                    "strategy {st} accepted a {len}-byte header"
+                );
+            }
+        }
+    }
+
+    /// Before the shared prefix check, hybrid and pqc never looked at the
+    /// strategy byte. Each strategy now refuses another's prefix up front.
+    #[test]
+    fn every_strategy_rejects_another_strategys_prefix() {
+        let all = strategies();
+        for (mut s, st) in strategies() {
+            for (_, other) in &all {
+                if *other == st {
+                    continue;
+                }
+                let mut h = encode_prefix(*other).to_vec();
+                h.extend_from_slice(&[0u8; 64]);
+                assert!(err_text(s.deserialize_header(&h)).contains("Strategy mismatch"));
+            }
+        }
+    }
 
     #[test]
     fn chunk_size_bounds_reject_zero_and_the_amplifying_range() {

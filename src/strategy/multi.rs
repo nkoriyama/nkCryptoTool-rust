@@ -398,9 +398,7 @@ impl CryptoStrategy for MultiStrategy {
 
     fn serialize_header(&self) -> Vec<u8> {
         let mut h = Vec::new();
-        h.extend_from_slice(b"NKCT");
-        h.extend_from_slice(&3u16.to_le_bytes());
-        h.push(self.get_strategy_type() as u8);
+        h.extend_from_slice(&v3::encode_prefix(self.get_strategy_type() as u8));
         h.push(ENTRY_COUNT);
         put_lp(&mut h, NAME_ECC.as_bytes());
         put_lp(&mut h, &self.ecc.serialize_header());
@@ -413,26 +411,16 @@ impl CryptoStrategy for MultiStrategy {
     }
 
     fn deserialize_header(&mut self, data: &[u8]) -> Result<usize> {
-        if data.len() < 8 || &data[0..4] != b"NKCT" {
-            return Err(CryptoError::FileRead("Invalid magic".to_string()));
-        }
-        if u16::from_le_bytes([data[4], data[5]]) != 3 {
-            return Err(CryptoError::FileRead("multi header: unsupported version".into()));
-        }
-        if data[6] != StrategyType::Multi as u8 {
+        v3::check_header_prefix(data, self.get_strategy_type() as u8)?;
+        let Some(&entry_count) = data.get(v3::V3_HEADER_PREFIX_LEN) else {
+            return Err(CryptoError::FileRead("Header too short".to_string()));
+        };
+        if entry_count != ENTRY_COUNT {
             return Err(CryptoError::FileRead(format!(
-                "multi header: strategy byte is {}, not {}",
-                data[6],
-                StrategyType::Multi as u8
+                "multi header: {entry_count} KEM entries, expected {ENTRY_COUNT}"
             )));
         }
-        if data[7] != ENTRY_COUNT {
-            return Err(CryptoError::FileRead(format!(
-                "multi header: {} KEM entries, expected {ENTRY_COUNT}",
-                data[7]
-            )));
-        }
-        let mut pos = 8;
+        let mut pos = v3::V3_HEADER_PREFIX_LEN + 1;
 
         expect_name(data, &mut pos, NAME_ECC)?;
         let ecc_h = read_lp(data, &mut pos, MAX_SUB_HEADER, "ECC sub-header")?;

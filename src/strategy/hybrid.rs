@@ -300,10 +300,7 @@ impl CryptoStrategy for HybridStrategy {
 
     fn serialize_header(&self) -> Vec<u8> {
         let mut header = Vec::new();
-        header.extend_from_slice(b"NKCT");
-        let outer_version: u16 = 3;
-        header.extend_from_slice(&outer_version.to_le_bytes());
-        header.push(self.get_strategy_type() as u8);
+        header.extend_from_slice(&v3::encode_prefix(self.get_strategy_type() as u8));
 
         let ecc_h = self.ecc.serialize_header();
         header.extend_from_slice(&(ecc_h.len() as u32).to_le_bytes());
@@ -319,25 +316,9 @@ impl CryptoStrategy for HybridStrategy {
     }
 
     fn deserialize_header(&mut self, data: &[u8]) -> Result<usize> {
-        if data.len() < 7 {
-            return Err(CryptoError::FileRead("Header too short".to_string()));
-        }
-        if &data[0..4] != b"NKCT" {
-            return Err(CryptoError::FileRead("Invalid magic".to_string()));
-        }
+        v3::check_header_prefix(data, self.get_strategy_type() as u8)?;
 
-        let outer_version = u16::from_le_bytes(
-            data[4..6]
-                .try_into()
-                .map_err(|_| CryptoError::FileRead("Invalid version".to_string()))?,
-        );
-        if outer_version != 3 {
-            return Err(CryptoError::FileRead(
-                "legacy v1/v2 file format is no longer supported; decrypt it with an older nkCryptoTool release and re-encrypt".into(),
-            ));
-        }
-
-        let mut pos = 7;
+        let mut pos = v3::V3_HEADER_PREFIX_LEN;
         if data.len() < pos + 4 {
             return Err(CryptoError::FileRead(
                 "Header too short for ECC length".to_string(),
@@ -555,7 +536,7 @@ mod tests {
         let mut strategy = HybridStrategy::new();
         // 7 bytes v3 header (magic + version 3 + strategy): too short for the
         // ECC length field that follows.
-        let data = b"NKCT\x03\x00\x02";
+        let data = b"NKCT\x03\x00\x03";
         let res = strategy.deserialize_header(data);
         assert!(res.is_err());
         if let Err(e) = res {
@@ -564,7 +545,7 @@ mod tests {
 
         // 11 bytes v3 header (enough for magic/version, but not enough for
         // the ECC/PQC bodies the lengths point at).
-        let data = b"NKCT\x03\x00\x02\x00\x00\x00\x00";
+        let data = b"NKCT\x03\x00\x03\x00\x00\x00\x00";
         let res = strategy.deserialize_header(data);
         assert!(res.is_err());
     }
