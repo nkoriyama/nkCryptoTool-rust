@@ -44,6 +44,8 @@ exclude = [
     "/graphify-out/",
     "/packaging/out/",
     "/scratch/",
+    # Lean proofs, checked by CI with Anneal; not needed to build the crate.
+    "/verify/",
     "/bench_keys/",
     "/.github/",
     "/diff.txt",

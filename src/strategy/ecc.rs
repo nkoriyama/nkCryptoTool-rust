@@ -797,11 +797,9 @@ fn encrypt_chunk_inner(
     plaintext: &[u8],
     is_final: bool,
 ) -> Result<Vec<u8>> {
-    if nonce_prefix.len() != V3_NONCE_PREFIX_LEN {
-        return Err(CryptoError::Parameter(
-            "v3 nonce prefix not initialized".to_string(),
-        ));
-    }
+    let nonce_prefix: &[u8; V3_NONCE_PREFIX_LEN] = nonce_prefix.try_into().map_err(|_| {
+        CryptoError::Parameter("v3 nonce prefix not initialized".to_string())
+    })?;
     let sid = sid.ok_or(CryptoError::Parameter(
         "v3 file session id not set".to_string(),
     ))?;
@@ -826,11 +824,9 @@ fn decrypt_chunk_inner(
     ciphertext_and_tag: &[u8],
     is_final: bool,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if nonce_prefix.len() != V3_NONCE_PREFIX_LEN {
-        return Err(CryptoError::Parameter(
-            "v3 nonce prefix not initialized".to_string(),
-        ));
-    }
+    let nonce_prefix: &[u8; V3_NONCE_PREFIX_LEN] = nonce_prefix.try_into().map_err(|_| {
+        CryptoError::Parameter("v3 nonce prefix not initialized".to_string())
+    })?;
     let sid = sid.ok_or(CryptoError::Parameter(
         "v3 file session id not set".to_string(),
     ))?;
