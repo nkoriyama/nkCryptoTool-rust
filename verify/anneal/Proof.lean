@@ -6,6 +6,7 @@ import Init.Data.BitVec.Lemmas
 import Init.Data.BitVec.Bootstrap
 import Init.Data.Nat.Lemmas
 import Init.Data.UInt.Lemmas
+import Init.Data.Int.Lemmas
 import Init.Omega
 import Spec
 public import Expected
@@ -15,7 +16,7 @@ import Anneal.MirSymExec.V2.Exec
 
 namespace Proof
 open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp Anneal.MirSymExec.V2
-open Spec (T8 T16)
+open Spec (T7 T8 T16)
 set_option maxRecDepth 100000
 
 theorem ev_arg (a : List Val) (b : MemoryState) (i : Nat) :
@@ -173,6 +174,117 @@ theorem chunks_all (P : Val → Prop) (k : Nat) (f : List AllocByte → Except F
             exact ⟨by rw [List.length_cons, hl], hf _ _ h1, ha⟩
 
 
+theorem ev_conc (a : List Val) (b : MemoryState) (v : Val) :
+    (SymValV2.conc v).evalFrom a b = some v := rfl
+
+theorem wbeq (w : IntWidth) : IntWidth.beq w w = true := by cases w <;> rfl
+
+theorem dec_u (w : IntWidth) (b : BitVec 128) (hb : truncateBits w b = b) :
+    decodeScalar ⟨w, false, b⟩ = Int.ofNat b.toNat := by
+  show (if false = true then _ else Int.ofNat (truncateBits w b).toNat) = _
+  rw [hb]; rfl
+
+theorem int_beq (x y : Nat) : (Int.ofNat x == Int.ofNat y) = Nat.beq x y := by
+  cases h : Nat.beq x y with
+  | true => rw [Nat.eq_of_beq_eq_true h]; exact beq_self_eq_true _
+  | false =>
+    have hne := Nat.ne_of_beq_eq_false h
+    exact beq_false_of_ne (fun e => hne (Int.ofNat.inj e))
+
+theorem int_ble (x y : Nat) : decide (Int.ofNat x ≤ Int.ofNat y) = Nat.ble x y := by
+  cases h : Nat.ble x y with
+  | true => exact decide_eq_true (Int.ofNat_le.mpr (Nat.le_of_ble_eq_true h))
+  | false =>
+    exact decide_eq_false (fun e =>
+      Nat.not_le_of_not_ble_eq_true (by rw [h]; exact Bool.false_ne_true) (Int.ofNat_le.mp e))
+
+theorem bin_cmp (op : BinOp) (w : IntWidth) (b c : BitVec 128)
+    (hb : truncateBits w b = b) (hc : truncateBits w c = c) :
+    evalBinOp op (.scalar ⟨w, false, b⟩) (.scalar ⟨w, false, c⟩) =
+      match op with
+      | .eq => .ok (.bool (Nat.beq b.toNat c.toNat))
+      | .ne => .ok (.bool (!Nat.beq b.toNat c.toNat))
+      | .le => .ok (.bool (Nat.ble b.toNat c.toNat))
+      | _ => evalBinOp op (.scalar ⟨w, false, b⟩) (.scalar ⟨w, false, c⟩) := by
+  cases op <;> try rfl
+  all_goals
+    simp only [evalBinOp, dec_u w b hb, dec_u w c hc, wbeq, BinOp.isShift, Bool.false_eq_true,
+      ↓reduceIte, Bool.true_and, beq_self_eq_true, Bool.not_true, int_beq, int_ble, bne]
+
+theorem ev_bin (a : List Val) (m : MemoryState) (op : BinOp) (l r : SymValV2) (lv rv : Val)
+    (hl : l.evalFrom a m = some lv) (hr : r.evalFrom a m = some rv) :
+    (SymValV2.binOp op l r).evalFrom a m = valBinOp? op lv rv := by
+  rw [SymValV2.evalFrom_binOp, hl, hr]
+
+theorem band (x y : Bool) : valBinOp? .bitAnd (.bool x) (.bool y) = some (.bool (x && y)) := rfl
+
+theorem cmp_eq (w : IntWidth) (b c : BitVec 128) (hb : truncateBits w b = b) (hc : truncateBits w c = c) :
+    valBinOp? .eq (.scalar ⟨w, false, b⟩) (.scalar ⟨w, false, c⟩) = some (.bool (Nat.beq b.toNat c.toNat)) := by
+  show (match evalBinOp _ _ _ with | .ok res => some res | .error _ => none) = _
+  rw [bin_cmp .eq w b c hb hc]
+
+theorem cmp_ne (w : IntWidth) (b c : BitVec 128) (hb : truncateBits w b = b) (hc : truncateBits w c = c) :
+    valBinOp? .ne (.scalar ⟨w, false, b⟩) (.scalar ⟨w, false, c⟩) = some (.bool (!Nat.beq b.toNat c.toNat)) := by
+  show (match evalBinOp _ _ _ with | .ok res => some res | .error _ => none) = _
+  rw [bin_cmp .ne w b c hb hc]
+
+theorem cmp_le (w : IntWidth) (b c : BitVec 128) (hb : truncateBits w b = b) (hc : truncateBits w c = c) :
+    valBinOp? .le (.scalar ⟨w, false, b⟩) (.scalar ⟨w, false, c⟩) = some (.bool (Nat.ble b.toNat c.toNat)) := by
+  show (match evalBinOp _ _ _ with | .ok res => some res | .error _ => none) = _
+  rw [bin_cmp .le w b c hb hc]
+
+/-- A `u8` whose bits are a natural `k` compares equal to the constant `k`
+exactly when its bits are `k`. -/
+theorem beq_bits (b : BitVec 128) (k : Nat) (hk : k < 2 ^ 128) :
+    Nat.beq b.toNat (BitVec.ofNat 128 k).toNat = true ↔ b = BitVec.ofNat 128 k := by
+  rw [Nat.beq_eq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]
+  constructor
+  · intro h; apply BitVec.eq_of_toNat_eq; rw [h, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]
+  · intro h; rw [h, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk]
+
+theorem beq_bv (b c : BitVec 128) : Nat.beq b.toNat c.toNat = true ↔ b = c := by
+  rw [Nat.beq_eq]
+  exact ⟨BitVec.eq_of_toNat_eq, fun h => h ▸ rfl⟩
+
+theorem tr8_0 : truncateBits .i8 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := by decide
+theorem tr8_3 : truncateBits .i8 (BitVec.ofNat 128 3) = BitVec.ofNat 128 3 := by decide
+theorem tr8_67 : truncateBits .i8 (BitVec.ofNat 128 67) = BitVec.ofNat 128 67 := by decide
+theorem tr8_75 : truncateBits .i8 (BitVec.ofNat 128 75) = BitVec.ofNat 128 75 := by decide
+theorem tr8_78 : truncateBits .i8 (BitVec.ofNat 128 78) = BitVec.ofNat 128 78 := by decide
+theorem tr8_84 : truncateBits .i8 (BitVec.ofNat 128 84) = BitVec.ofNat 128 84 := by decide
+theorem tr16_3 : truncateBits .i16 (BitVec.ofNat 128 3) = BitVec.ofNat 128 3 := by decide
+theorem tr32_0 : truncateBits .i32 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := by decide
+theorem tr32_max : truncateBits .i32 (BitVec.ofNat 128 67108864) = BitVec.ofNat 128 67108864 := by decide
+
+theorem dec_T7 (e : TargetEndian) (bs : List AllocByte) (v : Val)
+    (h : decodeValV2 e T7 bs = .ok (some v)) :
+    ∃ p0 p1 p2 p3 p4 p5 p6, v = .array [p0, p1, p2, p3, p4, p5, p6] ∧
+      IsU8 p0 ∧ IsU8 p1 ∧ IsU8 p2 ∧ IsU8 p3 ∧ IsU8 p4 ∧ IsU8 p5 ∧ IsU8 p6 := by
+  change ((if !Nat.beq bs.length (7 * 1) then Except.error FaultKind.unsupported else
+    match decodeFixedChunks 1 (decodeValV2 e (.int .i8 false)) 7 bs with
+    | .error k => Except.error k
+    | .ok none => Except.ok none
+    | .ok (some vs) => Except.ok (some (Val.array vs))) : Except FaultKind (Option Val)) = _ at h
+  cases hl : Nat.beq bs.length (7 * 1) with
+  | false => rw [hl] at h; cases h
+  | true =>
+    rw [hl] at h
+    change (match decodeFixedChunks 1 (decodeValV2 e (.int .i8 false)) 7 bs with
+      | .error k => Except.error k
+      | .ok none => Except.ok none
+      | .ok (some vs) => Except.ok (some (Val.array vs))) = _ at h
+    cases hc : decodeFixedChunks 1 (decodeValV2 e (.int .i8 false)) 7 bs with
+    | error k => rw [hc] at h; cases h
+    | ok o =>
+      cases o with
+      | none => rw [hc] at h; cases h
+      | some vs =>
+        rw [hc] at h; cases h
+        have ⟨hlen, hall⟩ := chunks_all IsU8 1 _ (fun bs v hd => dec_i8 e bs v hd) 7 bs vs hc
+        match vs, hlen, hall with
+        | [p0, p1, p2, p3, p4, p5, p6], _, ⟨a0, a1, a2, a3, a4, a5, a6, _⟩ =>
+          exact ⟨_, _, _, _, _, _, _, rfl, a0, a1, a2, a3, a4, a5, a6⟩
+
 theorem dec_T8 (e : TargetEndian) (bs : List AllocByte) (v : Val)
     (h : decodeValV2 e T8 bs = .ok (some v)) :
     ∃ p0 p1 p2 p3 p4 p5 p6 p7, v = .array [p0, p1, p2, p3, p4, p5, p6, p7] ∧
@@ -230,6 +342,57 @@ theorem dec_T16 (e : TargetEndian) (bs : List AllocByte) (v : Val)
         match vs, hlen, hall with
         | [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15], _, ⟨a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, _⟩ =>
           exact ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15⟩
+
+/-- A valid shared reference to `[u8; 7]` has provenance, and loading
+through it succeeds with a decodable value. -/
+theorem read_of_valid_7 (m : MemoryState) (p : PtrVal)
+    (h : refValidInMem m .shared T7 (.ptr p) = .ok ()) :
+    ∃ aid bs v, p.allocId = some aid ∧ loadIndirectV2 m T7 ⟨aid, p.offsetBytes.toNat⟩ = .ok (some v) ∧
+      readMemPtrV2 m T7 p = .ok v ∧ decodeValV2 profileV2TargetEndian T7 bs = .ok (some v) := by
+  have hS : isSupportedV2PointeeTy T7 = true := rfl
+  have hO : isOwnedDataTyV2 T7 = true := rfl
+  have hL : layoutOfTyV2 T7 = some ⟨7, 0⟩ := rfl
+  have hU : isUnsizedTy T7 = false := rfl
+  have hR : isRefTy T7 = false := rfl
+  have hM : Mutability.beq .shared .mut = false := rfl
+  have hN : Nat.blt 0 7 = true := rfl
+  have hN0 : Nat.beq 7 0 = false := rfl
+  cases hA : p.allocId with
+  | none =>
+    simp only [refValidInMem, hA, hS, hO, hL, hN, Bool.not_true, Bool.and_false, Bool.or_true,
+      ↓reduceIte, Bool.false_eq_true] at h
+    cases h
+  | some aid =>
+    simp only [refValidInMem, hA, hS, hO, hL, hM, Bool.not_true, Bool.and_false, Bool.false_and,
+      ↓reduceIte, Bool.false_eq_true] at h
+    cases hF : findAllocation aid m.allocations with
+    | none => rw [hF] at h; cases h
+    | some a =>
+      rw [hF] at h
+      cases hc : (!a.live || !isInBounds a p.offsetBytes.toNat 7 || !isAligned a p.offsetBytes.toNat 0) with
+      | true => simp only [hc, ↓reduceIte] at h; cases h
+      | false =>
+        simp only [hc, ↓reduceIte, Bool.false_eq_true] at h
+        cases hd : decodeValV2 profileV2TargetEndian T7 (List.take 7 (List.drop p.offsetBytes.toNat a.bytes)) with
+        | error k => rw [hd] at h; cases h
+        | ok ov =>
+          cases ov with
+          | none => rw [hd] at h; cases h
+          | some v =>
+            refine ⟨aid, _, v, rfl, ?_, ?_, hd⟩
+            · simp only [loadIndirectV2, readBytes, hL, hF, hc, hN0, hd, ↓reduceIte, Bool.false_eq_true]
+            · simp only [readMemPtrV2, loadIndirectV2, readBytes, hU, hL, hA, hF, hc, hN0, hR, hd,
+                ↓reduceIte, Bool.false_eq_true]
+
+theorem ptr_inv_7 (v : Val) (h : checkValV2 v (.ref .shared T7) = true) : ∃ p, v = .ptr p := by
+  cases v with
+  | ptr p => exact ⟨p, rfl⟩
+  | boxPtr p len => cases len <;> contradiction
+  | optionVal v =>
+    cases v with
+    | none => contradiction
+    | some v => contradiction
+  | _ => first | contradiction | exact absurd h (by decide)
 
 /-- A valid shared reference to `[u8; 8]` has provenance, and loading
 through it succeeds with a decodable value. -/
@@ -644,6 +807,367 @@ theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_1 q) :
 
 end Aad
 
+namespace Encode
+
+noncomputable abbrev P := entryProgForBody Captured.program 2
+
+noncomputable abbrev tree := (match symExecTreeV2 Captured.body_2 SymCutConfigV2.empty 400 (initSymFrameV2 2 Captured.body_2) [] with | .ok t => t | .error _ => .cutBlock 0 (initSymFrameV2 2 Captured.body_2) [])
+
+theorem tree_eq : symExecTreeV2 Captured.body_2 SymCutConfigV2.empty 400
+    (initSymFrameV2 2 Captured.body_2) [] = .ok tree := rfl
+
+theorem hmem : (initSymFrameV2 2 Captured.body_2).mem = SymMemV2.entry := rfl
+
+theorem ib : (SymValV2.intToBytes .little .i16 false
+      (SymValV2.conc (.scalar ⟨.i16, false, BitVec.ofNat 128 3⟩))).evalFrom a m =
+    some (.array [.scalar ⟨.i8, false, BitVec.ofNat 128 3⟩, .scalar ⟨.i8, false, BitVec.ofNat 128 0⟩]) := by
+  rw [ev_ib, ev_conc]; rfl
+
+theorem holds (f : BitVec 128) (cm : CallerMemory)
+    (hf : truncateBits .i8 f = f) (hCM : validCallerMemory cm = true) :
+    SymTreeHoldsV2 P ⟨[.scalar ⟨.i8, false, f⟩], cm⟩
+      (fun o => o = .returned ⟨.array (Spec.encodePrefix (.scalar ⟨.i8, false, f⟩)), cm⟩)
+      (fun _ _ _ => False) (fun _ _ _ _ _ _ => False) tree := by
+  have hc : checkValV2 (.array [.scalar ⟨.i8, false, BitVec.ofNat 128 3⟩,
+      .scalar ⟨.i8, false, BitVec.ofNat 128 0⟩]) (.array (.int .i8 false) 2) = true := by decide
+  show SymTreeHoldsV2 P _ _ _ _ (.ret _ _ _ .entry)
+  refine SymTreeHoldsV2.ret_entry ?_ hCM ?_ ?_ ?_ rfl
+  · repeat' (first | exact True.intro | apply And.intro)
+    all_goals simp only [symObligationHoldsV2From, Nat.zero_add, Nat.sub_self, hmem, tr8_0, tr8_3, tr8_67, tr8_75, tr8_78, tr8_84, tr16_3, tr32_0, tr32_max, ev_proj, ib]
+    all_goals first
+      | exact ⟨_, rfl, hc⟩
+      | exact ⟨_, rfl, checkScalar .i8 f hf⟩
+      | exact ⟨_, rfl, by decide⟩
+      | (rw [SymValV2.evalFrom_array]
+         simp only [evalSymValsV2From, List.foldr, List.map, Nat.zero_add, Nat.sub_self, hmem, tr8_0, tr8_3, tr8_67, tr8_75, tr8_78, tr8_84, tr16_3, tr32_0, tr32_max, ev_proj, ib]
+         refine ⟨_, rfl, ?_⟩
+         show (Nat.beq 7 7 && checkValUniformV2 _ _) = true
+         simp only [checkValUniformV2, checkScalar .i8 f hf]
+         rfl)
+  · rw [SymValV2.evalInMem_array]
+    simp only [evalSymValsV2From, List.foldr, List.map, Nat.zero_add, Nat.sub_self, hmem, tr8_0, tr8_3, tr8_67, tr8_75, tr8_78, tr8_84, tr16_3, tr32_0, tr32_max, ev_proj, ib]
+    rfl
+  · rfl
+  · rfl
+
+theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_2 q) :
+    WellFormedV2 P q ∧
+    match q.args with
+    | [s] =>
+      SatisfiesPostV2 P q (fun o => o = .returned ⟨.array (Spec.encodePrefix s), q.callerMem⟩) ∧
+        BehaviorV2 P q (.returned ⟨.array (Spec.encodePrefix s), q.callerMem⟩)
+    | _ => False := by
+  have hCM := hValid.1
+  have hArgs := hValid.2.1
+  cases q with
+  | mk args cm =>
+    dsimp only at hCM hArgs
+    change checkArgsMatchV2 args [.int .i8 false] = true at hArgs
+    match args, hArgs with
+    | [a0], hArgs =>
+      change (checkValV2 a0 _ && true) = true at hArgs
+      rw [Bool.and_true] at hArgs
+      obtain ⟨b, rfl, hw⟩ := scalar_inv _ a0 hArgs
+      have hH := holds b cm hw hCM
+      have hR := symExecV2_exact_of_tree (p := Captured.program) (defId := 2) (body := Captured.body_2)
+        (q := ⟨_, cm⟩) (cuts := SymCutConfigV2.empty) (fuel := 400)
+        (onCutBlock := fun _ _ _ => False) (onCutCall := fun _ _ _ _ _ _ => False)
+        rfl rfl hValid rfl
+        (fun k hk => match k, hk with
+          | 0, _ => ⟨_, rfl⟩
+          | k + 1, hk => absurd hk (by show ¬ (k + 1 < 1); omega))
+        tree_eq (fun _ _ _ h => h.elim) (fun _ _ _ _ _ _ h => h.elim) hH
+      exact ⟨hR.1, hR.2.2, hR.2.1⟩
+    | [], h => exact absurd h (by decide)
+    | a0 :: a1 :: rest, h =>
+      change (checkValV2 a0 _ && false) = true at h
+      rw [Bool.and_false] at h; exact nomatch h
+
+end Encode
+
+namespace PrefixOk
+
+noncomputable abbrev P := entryProgForBody Captured.program 3
+
+noncomputable abbrev tree := (match symExecTreeV2 Captured.body_3 SymCutConfigV2.empty 400 (initSymFrameV2 3 Captured.body_3) [] with | .ok t => t | .error _ => .cutBlock 0 (initSymFrameV2 3 Captured.body_3) [])
+
+theorem tree_eq : symExecTreeV2 Captured.body_3 SymCutConfigV2.empty 400
+    (initSymFrameV2 3 Captured.body_3) [] = .ok tree := rfl
+
+theorem hmem : (initSymFrameV2 3 Captured.body_3).mem = SymMemV2.entry := rfl
+
+/-- The value `prefix_ok` returns, as the conjunction of its seven comparisons. -/
+noncomputable abbrev R (b0 b1 b2 b3 b4 b5 b6 f : BitVec 128) : Bool := (((((((Nat.beq b0.toNat (BitVec.ofNat 128 78).toNat) && (Nat.beq b1.toNat (BitVec.ofNat 128 75).toNat)) && (Nat.beq b2.toNat (BitVec.ofNat 128 67).toNat)) && (Nat.beq b3.toNat (BitVec.ofNat 128 84).toNat)) && (Nat.beq b4.toNat (BitVec.ofNat 128 3).toNat)) && (Nat.beq b5.toNat (BitVec.ofNat 128 0).toNat)) && (Nat.beq b6.toNat f.toNat))
+
+theorem holds (p : PtrVal) (b0 b1 b2 b3 b4 b5 b6 f : BitVec 128) (cm : CallerMemory)
+    (hb0 : truncateBits .i8 b0 = b0)
+    (hb1 : truncateBits .i8 b1 = b1)
+    (hb2 : truncateBits .i8 b2 = b2)
+    (hb3 : truncateBits .i8 b3 = b3)
+    (hb4 : truncateBits .i8 b4 = b4)
+    (hb5 : truncateBits .i8 b5 = b5)
+    (hb6 : truncateBits .i8 b6 = b6)
+    (hf : truncateBits .i8 f = f) (hCM : validCallerMemory cm = true)
+    (hread : readMemPtrV2 (entryMemoryWithCaller cm) T7 p = .ok (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩])) :
+    SymTreeHoldsV2 P ⟨[.ptr p, .scalar ⟨.i8, false, f⟩], cm⟩
+      (fun o => o = .returned ⟨.bool (R b0 b1 b2 b3 b4 b5 b6 f), cm⟩)
+      (fun _ _ _ => False) (fun _ _ _ _ _ _ => False) tree := by
+  have hload : (SymValV2.load .entry (SymValV2.arg 0) T7).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩]) := by
+    show (match readMemPtrV2 (entryMemoryWithCaller cm) T7 p with
+      | .ok v => some v | .error _ => none) = _
+    rw [hread]
+  have hp0 : (SymValV2.projIndex 7 0 (SymValV2.load .entry (SymValV2.arg 0) T7)).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.scalar ⟨.i8, false, b0⟩) := by
+    rw [ev_proj, hload]; rfl
+  have hp1 : (SymValV2.projIndex 7 1 (SymValV2.load .entry (SymValV2.arg 0) T7)).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.scalar ⟨.i8, false, b1⟩) := by
+    rw [ev_proj, hload]; rfl
+  have hp2 : (SymValV2.projIndex 7 2 (SymValV2.load .entry (SymValV2.arg 0) T7)).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.scalar ⟨.i8, false, b2⟩) := by
+    rw [ev_proj, hload]; rfl
+  have hp3 : (SymValV2.projIndex 7 3 (SymValV2.load .entry (SymValV2.arg 0) T7)).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.scalar ⟨.i8, false, b3⟩) := by
+    rw [ev_proj, hload]; rfl
+  have hp4 : (SymValV2.projIndex 7 4 (SymValV2.load .entry (SymValV2.arg 0) T7)).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.scalar ⟨.i8, false, b4⟩) := by
+    rw [ev_proj, hload]; rfl
+  have hp5 : (SymValV2.projIndex 7 5 (SymValV2.load .entry (SymValV2.arg 0) T7)).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.scalar ⟨.i8, false, b5⟩) := by
+    rw [ev_proj, hload]; rfl
+  have hp6 : (SymValV2.projIndex 7 6 (SymValV2.load .entry (SymValV2.arg 0) T7)).evalFrom
+      [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) = some (.scalar ⟨.i8, false, b6⟩) := by
+    rw [ev_proj, hload]; rfl
+  have ha1 : (SymValV2.arg 1).evalFrom [.ptr p, .scalar ⟨.i8, false, f⟩] (entryMemoryWithCaller cm) =
+      some (.scalar ⟨.i8, false, f⟩) := rfl
+  have he0 := ev_bin _ _ .eq _ _ _ _ hp0 (ev_conc _ _ (.scalar ⟨.i8, false, BitVec.ofNat 128 78⟩))
+  rw [cmp_eq .i8 b0 _ hb0 tr8_78] at he0
+  have he1 := ev_bin _ _ .eq _ _ _ _ hp1 (ev_conc _ _ (.scalar ⟨.i8, false, BitVec.ofNat 128 75⟩))
+  rw [cmp_eq .i8 b1 _ hb1 tr8_75] at he1
+  have he2 := ev_bin _ _ .eq _ _ _ _ hp2 (ev_conc _ _ (.scalar ⟨.i8, false, BitVec.ofNat 128 67⟩))
+  rw [cmp_eq .i8 b2 _ hb2 tr8_67] at he2
+  have he3 := ev_bin _ _ .eq _ _ _ _ hp3 (ev_conc _ _ (.scalar ⟨.i8, false, BitVec.ofNat 128 84⟩))
+  rw [cmp_eq .i8 b3 _ hb3 tr8_84] at he3
+  have he4 := ev_bin _ _ .eq _ _ _ _ hp4 (ev_conc _ _ (.scalar ⟨.i8, false, BitVec.ofNat 128 3⟩))
+  rw [cmp_eq .i8 b4 _ hb4 tr8_3] at he4
+  have he5 := ev_bin _ _ .eq _ _ _ _ hp5 (ev_conc _ _ (.scalar ⟨.i8, false, BitVec.ofNat 128 0⟩))
+  rw [cmp_eq .i8 b5 _ hb5 tr8_0] at he5
+  have he6 := ev_bin _ _ .eq _ _ _ _ hp6 ha1
+  rw [cmp_eq .i8 b6 f hb6 hf] at he6
+  have hc0 := he0
+  have hc1 := ev_bin _ _ .bitAnd _ _ _ _ hc0 he1
+  rw [band] at hc1
+  have hc2 := ev_bin _ _ .bitAnd _ _ _ _ hc1 he2
+  rw [band] at hc2
+  have hc3 := ev_bin _ _ .bitAnd _ _ _ _ hc2 he3
+  rw [band] at hc3
+  have hc4 := ev_bin _ _ .bitAnd _ _ _ _ hc3 he4
+  rw [band] at hc4
+  have hc5 := ev_bin _ _ .bitAnd _ _ _ _ hc4 he5
+  rw [band] at hc5
+  have hc6 := ev_bin _ _ .bitAnd _ _ _ _ hc5 he6
+  rw [band] at hc6
+  have h0 := checkScalar .i8 b0 hb0
+  have h1 := checkScalar .i8 b1 hb1
+  have h2 := checkScalar .i8 b2 hb2
+  have h3 := checkScalar .i8 b3 hb3
+  have h4 := checkScalar .i8 b4 hb4
+  have h5 := checkScalar .i8 b5 hb5
+  have h6 := checkScalar .i8 b6 hb6
+  have hfc := checkScalar .i8 f hf
+  have hTc : checkValV2 (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩]) T7 = true := by
+    show (Nat.beq 7 7 && checkValUniformV2 _ _) = true
+    simp only [checkValUniformV2, h0, h1, h2, h3, h4, h5, h6]
+    rfl
+  show SymTreeHoldsV2 P _ _ _ _ (.ret _ _ _ .entry)
+  refine SymTreeHoldsV2.ret_entry ?_ hCM ?_ ?_ ?_ rfl
+  · repeat' (first | exact True.intro | apply And.intro)
+    · exact ⟨_, _, _, rfl, rfl, hread⟩
+    all_goals simp only [symObligationHoldsV2From, Nat.add_sub_cancel, Nat.zero_add, Nat.sub_self, hmem,
+      tr8_0, tr8_3, tr8_67, tr8_75, tr8_78, tr8_84, tr16_3, tr32_0, tr32_max, hload, ha1, hp0, hp1, hp2, hp3, hp4, hp5, hp6, he0, he1, he2, he3, he4, he5, he6, hc1, hc2, hc3, hc4, hc5, hc6, Option.some.injEq, exists_eq_left', h0, h1, h2, h3, h4, h5, h6, hfc, hTc]
+    all_goals first | rfl | exact ⟨_, rfl, rfl⟩
+  · simp only [Nat.add_sub_cancel, Nat.zero_add, Nat.sub_self, hmem, tr8_0, tr8_3, tr8_67, tr8_75, tr8_78, tr8_84, tr16_3, tr32_0, tr32_max]
+    exact hc6
+  · rfl
+  · rfl
+
+theorem iff (b0 b1 b2 b3 b4 b5 b6 f : BitVec 128) :
+    R b0 b1 b2 b3 b4 b5 b6 f = true ↔ [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩] = Spec.encodePrefix (.scalar ⟨.i8, false, f⟩) := by
+  have m3 : Nat.mod 3 256 = 3 := by decide
+  have d3 : Nat.div 3 256 = 0 := by decide
+  simp only [R, Spec.encodePrefix, Spec.u8, m3, d3, Bool.and_eq_true, List.cons.injEq, Val.scalar.injEq,
+    ScalarVal.mk.injEq, true_and, and_true, beq_bits b0 78 (by decide), beq_bits b1 75 (by decide), beq_bits b2 67 (by decide), beq_bits b3 84 (by decide), beq_bits b4 3 (by decide), beq_bits b5 0 (by decide), beq_bv b6 f, and_assoc]
+
+theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_3 q) :
+    WellFormedV2 P q ∧
+    match q.args with
+    | [.ptr pv, s] =>
+      ∃ aid ps r, pv.allocId = some aid ∧
+        loadIndirectV2 (entryMemoryWithCaller q.callerMem) T7 ⟨aid, pv.offsetBytes.toNat⟩ =
+          .ok (some (.array ps)) ∧
+        (r = true ↔ ps = Spec.encodePrefix s) ∧
+        SatisfiesPostV2 P q (fun o => o = .returned ⟨.bool r, q.callerMem⟩) ∧
+          BehaviorV2 P q (.returned ⟨.bool r, q.callerMem⟩)
+    | _ => False := by
+  have hCM := hValid.1
+  have hArgs := hValid.2.1
+  have hRefs := hValid.2.2.1
+  cases q with
+  | mk args cm =>
+    dsimp only at hCM hArgs hRefs
+    change checkArgsMatchV2 args [.ref .shared T7, .int .i8 false] = true at hArgs
+    change refsValidInMemList (entryMemoryWithCaller cm) [.ref .shared T7, .int .i8 false] args = true at hRefs
+    match args, hArgs, hRefs with
+    | [a0, a1], hArgs, hRefs =>
+      change (checkValV2 a0 _ && (checkValV2 a1 _ && true)) = true at hArgs
+      simp only [Bool.and_true, Bool.and_eq_true] at hArgs
+      obtain ⟨c0, c1⟩ := hArgs
+      obtain ⟨f, rfl, hf⟩ := scalar_inv .i8 a1 c1
+      obtain ⟨p, rfl⟩ := ptr_inv_7 a0 c0
+      have hRV : refValidInMem (entryMemoryWithCaller cm) .shared T7 (.ptr p) = .ok () := by
+        change (refsValidInMem (entryMemoryWithCaller cm) (.ref .shared T7) (.ptr p) &&
+          (refsValidInMem (entryMemoryWithCaller cm) (.int .i8 false) (.scalar ⟨.i8, false, f⟩) && true)) = true at hRefs
+        simp only [Bool.and_true, Bool.and_eq_true] at hRefs
+        have h1 := hRefs.1
+        change (match refValidInMem (entryMemoryWithCaller cm) .shared T7 (.ptr p) with
+          | .ok () => true | .error _ => false) = true at h1
+        cases hr : refValidInMem (entryMemoryWithCaller cm) .shared T7 (.ptr p) with
+        | ok u => cases u; rfl
+        | error k => rw [hr] at h1; cases h1
+      obtain ⟨aid, bs, v, hA, hLoad, hRead, hDec⟩ := read_of_valid_7 _ p hRV
+      obtain ⟨p0, p1, p2, p3, p4, p5, p6, rfl, u0, u1, u2, u3, u4, u5, u6⟩ := dec_T7 _ bs v hDec
+      obtain ⟨b0, rfl, hb0⟩ := u0
+      obtain ⟨b1, rfl, hb1⟩ := u1
+      obtain ⟨b2, rfl, hb2⟩ := u2
+      obtain ⟨b3, rfl, hb3⟩ := u3
+      obtain ⟨b4, rfl, hb4⟩ := u4
+      obtain ⟨b5, rfl, hb5⟩ := u5
+      obtain ⟨b6, rfl, hb6⟩ := u6
+      have hH := holds p b0 b1 b2 b3 b4 b5 b6 f cm hb0 hb1 hb2 hb3 hb4 hb5 hb6 hf hCM hRead
+      have hR := symExecV2_exact_of_tree (p := Captured.program) (defId := 3) (body := Captured.body_3)
+        (q := ⟨[.ptr p, .scalar ⟨.i8, false, f⟩], cm⟩) (cuts := SymCutConfigV2.empty) (fuel := 400)
+        (onCutBlock := fun _ _ _ => False) (onCutCall := fun _ _ _ _ _ _ => False)
+        rfl rfl hValid rfl
+        (fun k hk => match k, hk with
+          | 0, _ => ⟨_, rfl⟩
+          | 1, _ => ⟨_, rfl⟩
+          | k + 2, hk => absurd hk (by show ¬ (k + 2 < 2); omega))
+        tree_eq (fun _ _ _ h => h.elim) (fun _ _ _ _ _ _ h => h.elim) hH
+      exact ⟨hR.1, aid, _, _, hA, hLoad, iff b0 b1 b2 b3 b4 b5 b6 f, hR.2.2, hR.2.1⟩
+    | [], h, _ => exact absurd h (by decide)
+    | [a0], h, _ =>
+      change (checkValV2 a0 _ && false) = true at h
+      rw [Bool.and_false] at h; exact nomatch h
+    | a0 :: a1 :: a2 :: rest, h, _ =>
+      change (checkValV2 a0 _ && (checkValV2 a1 _ && false)) = true at h
+      rw [Bool.and_false, Bool.and_false] at h; exact nomatch h
+
+/-- Round trip: when the seven bytes behind the reference are what
+`encode_prefix(s)` returns, `prefix_ok(&them, s)` returns `true`. This is a
+consequence of the two specifications, checked here but not part of the
+claim Anneal reports. -/
+theorem roundtrip (q : Query) (hValid : ValidEntryArgsV2 Captured.body_3 q) (pv : PtrVal) (s : Val)
+    (hq : q.args = [.ptr pv, s]) (aid : Nat) (hA : pv.allocId = some aid)
+    (hMem : loadIndirectV2 (entryMemoryWithCaller q.callerMem) T7 ⟨aid, pv.offsetBytes.toNat⟩ =
+      .ok (some (.array (Spec.encodePrefix s)))) :
+    BehaviorV2 P q (.returned ⟨.bool true, q.callerMem⟩) := by
+  have hm := (main q hValid).2
+  rw [hq] at hm
+  obtain ⟨aid', ps, r, hA', hL, hiff, _, hB⟩ := hm
+  rw [hA] at hA'
+  cases hA'
+  rw [hMem] at hL
+  cases hL
+  rw [hiff.mpr rfl] at hB
+  exact hB
+
+end PrefixOk
+
+namespace Chunk
+
+noncomputable abbrev P := entryProgForBody Captured.program 4
+
+noncomputable abbrev tree := (match symExecTreeV2 Captured.body_4 SymCutConfigV2.empty 400 (initSymFrameV2 4 Captured.body_4) [] with | .ok t => t | .error _ => .cutBlock 0 (initSymFrameV2 4 Captured.body_4) [])
+
+theorem tree_eq : symExecTreeV2 Captured.body_4 SymCutConfigV2.empty 400
+    (initSymFrameV2 4 Captured.body_4) [] = .ok tree := rfl
+
+theorem hmem : (initSymFrameV2 4 Captured.body_4).mem = SymMemV2.entry := rfl
+
+theorem holds (b : BitVec 128) (cm : CallerMemory)
+    (hw : truncateBits .i32 b = b) (hCM : validCallerMemory cm = true) :
+    SymTreeHoldsV2 P ⟨[.scalar ⟨.i32, false, b⟩], cm⟩
+      (fun o => o = .returned ⟨.bool (!(Nat.beq b.toNat 0) && Nat.ble b.toNat 67108864), cm⟩)
+      (fun _ _ _ => False) (fun _ _ _ _ _ _ => False) tree := by
+  have ha : (SymValV2.arg 0).evalFrom [.scalar ⟨.i32, false, b⟩] (entryMemoryWithCaller cm) =
+      some (.scalar ⟨.i32, false, b⟩) := rfl
+  have hne := ev_bin _ _ .ne _ _ _ _ ha (ev_conc _ _ (.scalar ⟨.i32, false, BitVec.ofNat 128 0⟩))
+  rw [cmp_ne .i32 b _ hw tr32_0] at hne
+  have hle := ev_bin _ _ .le _ _ _ _ ha (ev_conc _ _ (.scalar ⟨.i32, false, BitVec.ofNat 128 67108864⟩))
+  rw [cmp_le .i32 b _ hw tr32_max] at hle
+  have hand := ev_bin _ _ .bitAnd _ _ _ _ hne hle
+  rw [band] at hand
+  show SymTreeHoldsV2 P _ _ _ _ (.ret _ _ _ .entry)
+  refine SymTreeHoldsV2.ret_entry ?_ hCM ?_ ?_ ?_ rfl
+  · repeat' (first | exact True.intro | apply And.intro)
+    all_goals simp only [symObligationHoldsV2From, Nat.zero_add, Nat.sub_self, hmem, tr32_0, tr32_max]
+    all_goals first
+      | exact ⟨_, hand, rfl⟩
+      | exact ⟨_, hne, rfl⟩
+      | exact ⟨_, hle, rfl⟩
+      | exact ⟨_, rfl, checkScalar .i32 b hw⟩
+  · simp only [Nat.zero_add, Nat.sub_self, hmem, tr32_0, tr32_max]
+    exact hand
+  · rfl
+  · rfl
+
+theorem iff (n : Nat) :
+    ((!Nat.beq n 0) && Nat.ble n 67108864) = true ↔ (0 < n ∧ n ≤ 64 * 1024 * 1024) := by
+  rw [Bool.and_eq_true, Bool.not_eq_true', Nat.ble_eq]
+  constructor
+  · intro h; exact ⟨Nat.pos_of_ne_zero (Nat.ne_of_beq_eq_false h.1), h.2⟩
+  · intro h
+    refine ⟨?_, h.2⟩
+    cases hb : Nat.beq n 0 with
+    | false => rfl
+    | true => exact absurd (Nat.eq_of_beq_eq_true hb) (Nat.pos_iff_ne_zero.mp h.1)
+
+theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_4 q) :
+    WellFormedV2 P q ∧
+    match q.args with
+    | [.scalar n] =>
+      ∃ r, (r = true ↔ (0 < n.bits.toNat ∧ n.bits.toNat ≤ 64 * 1024 * 1024)) ∧
+        SatisfiesPostV2 P q (fun o => o = .returned ⟨.bool r, q.callerMem⟩) ∧
+          BehaviorV2 P q (.returned ⟨.bool r, q.callerMem⟩)
+    | _ => False := by
+  have hCM := hValid.1
+  have hArgs := hValid.2.1
+  cases q with
+  | mk args cm =>
+    dsimp only at hCM hArgs
+    change checkArgsMatchV2 args [.int .i32 false] = true at hArgs
+    match args, hArgs with
+    | [a0], hArgs =>
+      change (checkValV2 a0 _ && true) = true at hArgs
+      rw [Bool.and_true] at hArgs
+      obtain ⟨b, rfl, hw⟩ := scalar_inv _ a0 hArgs
+      have hH := holds b cm hw hCM
+      have hR := symExecV2_exact_of_tree (p := Captured.program) (defId := 4) (body := Captured.body_4)
+        (q := ⟨_, cm⟩) (cuts := SymCutConfigV2.empty) (fuel := 400)
+        (onCutBlock := fun _ _ _ => False) (onCutCall := fun _ _ _ _ _ _ => False)
+        rfl rfl hValid rfl
+        (fun k hk => match k, hk with
+          | 0, _ => ⟨_, rfl⟩
+          | k + 1, hk => absurd hk (by show ¬ (k + 1 < 1); omega))
+        tree_eq (fun _ _ _ h => h.elim) (fun _ _ _ _ _ _ h => h.elim) hH
+      exact ⟨hR.1, _, iff b.toNat, hR.2.2, hR.2.1⟩
+    | [], h => exact absurd h (by decide)
+    | a0 :: a1 :: rest, h =>
+      change (checkValV2 a0 _ && false) = true at h
+      rw [Bool.and_false] at h; exact nomatch h
+
+end Chunk
+
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro defId body hFound
@@ -656,7 +1180,21 @@ public theorem verify : Expected.claim := by
       have hEq : Captured.body_1 = body := Option.some.inj hFound
       subst hEq
       exact ⟨hFound, rfl, fun q hValid _ => (Aad.main q hValid).1⟩
-    | _ + 2, hFound => cases hFound
-  · exact ⟨fun q hValid => (Nonce.main q hValid).2, fun q hValid => (Aad.main q hValid).2⟩
+    | 2, hFound =>
+      have hEq : Captured.body_2 = body := Option.some.inj hFound
+      subst hEq
+      exact ⟨hFound, rfl, fun q hValid _ => (Encode.main q hValid).1⟩
+    | 3, hFound =>
+      have hEq : Captured.body_3 = body := Option.some.inj hFound
+      subst hEq
+      exact ⟨hFound, rfl, fun q hValid _ => (PrefixOk.main q hValid).1⟩
+    | 4, hFound =>
+      have hEq : Captured.body_4 = body := Option.some.inj hFound
+      subst hEq
+      exact ⟨hFound, rfl, fun q hValid _ => (Chunk.main q hValid).1⟩
+    | _ + 5, hFound => cases hFound
+  · exact ⟨fun q hValid => (Nonce.main q hValid).2, fun q hValid => (Aad.main q hValid).2,
+      fun q hValid => (Encode.main q hValid).2, fun q hValid => (PrefixOk.main q hValid).2,
+      fun q hValid => (Chunk.main q hValid).2⟩
 
 end Proof

@@ -29,6 +29,14 @@ abbrev T8 : MirTy := .array (.int .i8 false) 8
 /-- `[u8; 16]`, the file session id. -/
 abbrev T16 : MirTy := .array (.int .i8 false) 16
 
+/-- `[u8; 7]`, the header prefix. -/
+abbrev T7 : MirTy := .array (.int .i8 false) 7
+
+/-- The 7-byte v3 header prefix for strategy byte `s`: `"NKCT"`, then the
+    version 3 as a little-endian u16 (`3 mod 256`, `3 / 256`), then `s`. -/
+def encodePrefix (s : Val) : List Val :=
+  [u8 78, u8 75, u8 67, u8 84, u8 (Nat.mod 3 256), u8 (Nat.div 3 256), s]
+
 /-- `build_nonce(&prefix, counter)`: on every valid call the 8 bytes behind
     the reference are readable, and the call returns, without panicking,
     exactly `*prefix || be32(counter)`. -/
@@ -67,7 +75,57 @@ def aadPost (p : Program) : Prop :=
               (.returned ⟨.array (ps ++ beBytes c.bits.toNat ++ [.scalar f]), q.callerMem⟩)
       | _ => False
 
-def specs : SpecsV2 := ⟨fun _ _ => True, fun p => noncePost p ∧ aadPost p⟩
+/-- `encode_prefix(strategy)`: never panics; returns exactly
+    `encodePrefix strategy`. -/
+def encodePost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 2 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [s] =>
+        SatisfiesPostV2 (entryProgForBody p 2) q
+            (fun o => o = .returned ⟨.array (encodePrefix s), q.callerMem⟩) ∧
+          BehaviorV2 (entryProgForBody p 2) q (.returned ⟨.array (encodePrefix s), q.callerMem⟩)
+      | _ => False
+
+/-- `prefix_ok(&prefix, strategy)`: the 7 bytes behind the reference are
+    readable, and the call returns, without panicking, a bool that is true
+    exactly when those bytes are `encodePrefix strategy`. -/
+def prefixOkPost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 3 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [.ptr pv, s] =>
+        ∃ aid ps r, pv.allocId = some aid ∧
+          loadIndirectV2 (entryMemoryWithCaller q.callerMem) T7 ⟨aid, pv.offsetBytes.toNat⟩ =
+            .ok (some (.array ps)) ∧
+          (r = true ↔ ps = encodePrefix s) ∧
+          SatisfiesPostV2 (entryProgForBody p 3) q
+              (fun o => o = .returned ⟨.bool r, q.callerMem⟩) ∧
+            BehaviorV2 (entryProgForBody p 3) q (.returned ⟨.bool r, q.callerMem⟩)
+      | _ => False
+
+/-- `chunk_size_ok(n)`: never panics; returns a bool that is true exactly
+    when `0 < n ≤ 64 MiB`. -/
+def chunkSizePost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 4 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [.scalar n] =>
+        ∃ r, (r = true ↔ (0 < n.bits.toNat ∧ n.bits.toNat ≤ 64 * 1024 * 1024)) ∧
+          SatisfiesPostV2 (entryProgForBody p 4) q
+              (fun o => o = .returned ⟨.bool r, q.callerMem⟩) ∧
+            BehaviorV2 (entryProgForBody p 4) q (.returned ⟨.bool r, q.callerMem⟩)
+      | _ => False
+
+def specs : SpecsV2 :=
+  ⟨fun _ _ => True, fun p =>
+    noncePost p ∧ aadPost p ∧ encodePost p ∧ prefixOkPost p ∧ chunkSizePost p⟩
 
 end Spec
 

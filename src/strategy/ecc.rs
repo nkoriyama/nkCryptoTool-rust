@@ -557,10 +557,7 @@ impl CryptoStrategy for EccStrategy {
 
     fn serialize_header(&self) -> Vec<u8> {
         let mut header = Vec::new();
-        header.extend_from_slice(b"NKCT");
-        let version: u16 = 3;
-        header.extend_from_slice(&version.to_le_bytes());
-        header.push(self.get_strategy_type() as u8);
+        header.extend_from_slice(&v3::encode_prefix(self.get_strategy_type() as u8));
 
         header.extend_from_slice(&(self.curve_name.len() as u32).to_le_bytes());
         header.extend_from_slice(self.curve_name.as_bytes());
@@ -586,31 +583,8 @@ impl CryptoStrategy for EccStrategy {
     }
 
     fn deserialize_header(&mut self, data: &[u8]) -> Result<usize> {
-        if data.len() < 7 {
-            return Err(CryptoError::FileRead("Header too short".to_string()));
-        }
-        if &data[0..4] != b"NKCT" {
-            return Err(CryptoError::FileRead("Invalid magic".to_string()));
-        }
-
-        let mut pos = 4;
-        let version = u16::from_le_bytes(
-            data[pos..pos + 2]
-                .try_into()
-                .map_err(|_| CryptoError::FileRead("Invalid version".to_string()))?,
-        );
-        pos += 2;
-        if version != 3 {
-            return Err(CryptoError::FileRead(
-                "legacy v1/v2 file format is no longer supported; decrypt it with an older nkCryptoTool release and re-encrypt".into(),
-            ));
-        }
-
-        let strategy_type = data[pos];
-        pos += 1;
-        if strategy_type != self.get_strategy_type() as u8 {
-            return Err(CryptoError::FileRead("Strategy mismatch".to_string()));
-        }
+        v3::check_header_prefix(data, self.get_strategy_type() as u8)?;
+        let mut pos = v3::V3_HEADER_PREFIX_LEN;
 
         let read_string = |p: &mut usize| -> Result<String> {
             if data.len() < *p + 4 {

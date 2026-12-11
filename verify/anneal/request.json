@@ -5,14 +5,33 @@
     "crate_root": "src/strategy/v3_layout.rs",
     "crate_name": "v3_layout",
     "edition": "2021",
-    "source_files": ["src/strategy/v3_layout.rs"]
+    "source_files": [
+      "src/strategy/v3_layout.rs"
+    ]
   },
-  "scope": { "kind": "selected_unit", "roots": ["build_nonce", "build_aad"] },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "build_nonce",
+      "build_aad",
+      "encode_prefix",
+      "prefix_ok",
+      "chunk_size_ok"
+    ]
+  },
   "proof": {
     "source_root": ".",
     "sources": [
-      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
-      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
     ]
   }
 }

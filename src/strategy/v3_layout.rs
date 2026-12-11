@@ -4,12 +4,13 @@
  * This file is part of nkCryptoTool.
  */
 
-//! Byte layout of the v3 per-chunk nonce and AAD (SPEC §16.3).
+//! Fixed-size parts of the v3 format: the 7-byte header prefix, the chunk
+//! size bound, and the per-chunk nonce and AAD (SPEC §16.3).
 //!
 //! This file is formally verified with Anneal (`verify/anneal/`): the
 //! verifier compiles *this exact file* as a crate of its own and proves, over
-//! its MIR, that both functions never panic and return exactly the layout
-//! documented on each. For that to stay true the file must keep three
+//! its MIR, that every function here never panics and returns exactly what
+//! its doc comment says. For that to stay true the file must keep these
 //! properties, which `verify/anneal/README.md` explains:
 //!
 //! - no `use` of anything outside `core` (the verified crate has no
@@ -17,7 +18,10 @@
 //! - fixed-size array parameters, so lengths are type facts and no runtime
 //!   length check (or panic) is needed;
 //! - element-wise destructuring rather than range indexing or
-//!   `copy_from_slice`, which the verifier does not support yet.
+//!   `copy_from_slice`, which the verifier does not support yet;
+//! - no branches: boolean results combine with `&`, not `&&`, so each body
+//!   is a single path. (`&&` would be equally correct; it only makes the
+//!   proof larger.)
 //!
 //! The lengths are literals here; `streaming_aead` pins them to its
 //! `V3_*_LEN` constants with compile-time assertions.
@@ -40,4 +44,32 @@ pub fn build_aad(session_id: &[u8; 16], counter: u32, flags: u8) -> [u8; 21] {
     [
         s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, c0, c1, c2, c3, flags,
     ]
+}
+
+/// The 7-byte prefix of every v3 header: `"NKCT"`, the format version 3 as a
+/// little-endian u16, and the strategy byte.
+pub fn encode_prefix(strategy: u8) -> [u8; 7] {
+    let [v0, v1] = 3u16.to_le_bytes();
+    [b'N', b'K', b'C', b'T', v0, v1, strategy]
+}
+
+/// Whether `prefix` is exactly `encode_prefix(strategy)`: the magic, version 3,
+/// and the expected strategy byte. This is the only check a header's first
+/// seven bytes get; everything after them is length-prefixed.
+pub fn prefix_ok(prefix: &[u8; 7], strategy: u8) -> bool {
+    let p: [u8; 7] = *prefix;
+    let [m0, m1, m2, m3, v0, v1, s] = p;
+    (m0 == b'N')
+        & (m1 == b'K')
+        & (m2 == b'C')
+        & (m3 == b'T')
+        & (v0 == 3)
+        & (v1 == 0)
+        & (s == strategy)
+}
+
+/// Whether a header-declared chunk size is acceptable: nonzero and at most
+/// 64 MiB (`V3_MAX_CHUNK_SIZE`).
+pub fn chunk_size_ok(chunk_size: u32) -> bool {
+    (chunk_size != 0) & (chunk_size <= 67_108_864)
 }
