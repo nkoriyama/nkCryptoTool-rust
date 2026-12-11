@@ -10,9 +10,7 @@ This document provides a detailed technical specification of the `nkCryptoTool` 
 - **CLI / GUI Wrapper**: Handles command-line arguments, GUI invocation, and configuration (`main.rs`, `config.rs`, `src/gui/`).
 - **Core Processor**: Manages high-level cryptographic workflows (`processor.rs`).
 - **Cryptographic Strategies**: Implements specific cryptographic operations (ECC, PQC, Hybrid, Streaming AEAD) (`src/strategy/`).
-- **Cryptographic Backends**: Abstracted interface for different implementations (`src/backend/`).
-    - **OpenSSL Backend**: High-performance, FIPS-compliant operations.
-    - **RustCrypto Backend**: Pure-Rust alternative for portability.
+- **Cryptographic Backend**: Pure-Rust implementations (RustCrypto crates, `fips203`, `fips204`) behind `src/backend/`. An OpenSSL backend existed until 2026-12; files it wrote remain readable (`tests/fixtures/openssl_backend/`).
 - **Network Processor**: Implements the NKCT protocol for secure file transfer and chat (`src/network/`, `src/ticket.rs`).
 - **Key Management**: Handles key generation, storage, and TPM integration (`src/key/`, `utils.rs`).
 
@@ -208,7 +206,7 @@ Each message is a self-contained AEAD packet:
 ### 3.6 Nonce Management and Replay Protection
 
 #### Nonce Rules:
-- **Generation**: Nonces are generated using a cryptographically secure RNG (OpenSSL `RAND_bytes` or Rust `OsRng`).
+- **Generation**: Nonces are generated using a cryptographically secure RNG (`OsRng`).
 - **Uniqueness**: A nonce MUST NEVER be reused with the same key. In Chat mode, a new random 12-byte nonce is generated for every single message.
 - **Re-initialization**: In Chat mode, the AEAD state is re-initialized for every packet using the transmitted nonce and the static session key.
 
@@ -357,13 +355,11 @@ This guarantees that **no plaintext byte reaches the destination unless every ch
 - **Async Runtime**: `tokio`.
 - **Key Dependencies**:
     - `fips203`, `fips204`: NIST Post-Quantum standards.
-    - `openssl`: High-performance backend.
     - `zeroize`: Memory security.
     - `clap`: Command-line interface.
 
 ### 5.2 Build Features
 - `backend-rustcrypto` (Default): Pure-Rust implementations using `fips203` (ML-KEM), `fips204` (ML-DSA), `aes-gcm`, `chacha20poly1305`, `p256`, `sha3`, `pkcs8`. Supports all algorithms without external dependencies.
-- `backend-openssl`: Uses OpenSSL for all cryptographic operations including PQC. **Requires OpenSSL 3.5 or later** for native ML-KEM/ML-DSA support. Earlier versions will fail at PQC keygen. Enable with `--no-default-features --features backend-openssl`.
 
 ---
 
@@ -544,7 +540,7 @@ Security properties, particularly the `Zeroizing` status and memory protection, 
 While relying on RAII and the `Drop` trait for automatic cleanup, the principle of explicit destruction is preferred. Sensitive data should be zeroed as soon as its functional requirement is met, rather than waiting for the end of its lexical scope whenever practical.
 
 ### 11.5 Backend Distrust Model
-External cryptographic libraries (OpenSSL, RustCrypto ecosystem) are treated as "trusted but verified" black boxes. The tool's design assumes that their internal states might not be perfect, and thus it enforces additional layers of protection (like manual zeroization and re-initialization) to mitigate potential backend-specific vulnerabilities.
+External cryptographic libraries (the RustCrypto ecosystem, `fips203` / `fips204`) are treated as "trusted but verified" black boxes. The tool's design assumes that their internal states might not be perfect, and thus it enforces additional layers of protection (like manual zeroization and re-initialization) to mitigate potential backend-specific vulnerabilities.
 
 ### 11.6 State Machine Consistency
 Any performance optimizations (e.g., the use of `re_init` instead of full re-allocation) must be mathematically and logically consistent with the intended cryptographic state transition model.

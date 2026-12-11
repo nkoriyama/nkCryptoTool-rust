@@ -2,8 +2,7 @@
 # Phase 5 P1 environment pre-flight check (P1-R5).
 #
 # Advisory script that reports OS-specific build requirements for the
-# three crypto backends (backend-openssl / backend-openssl-vendored /
-# backend-rustcrypto) and the four GUI features (gui-camera / gui-notifications
+# crypto backend (backend-rustcrypto) and the four GUI features (gui-camera / gui-notifications
 # / gui-screen-protection / gui-file-transfer).
 #
 # This script is INFORMATIONAL: missing optional dependencies produce
@@ -65,77 +64,49 @@ else
 fi
 
 # ----------------------------------------------------------------------------
-# 3. C compiler (mandatory: openssl-sys, ring, fips203/204 link C code)
+# 3. C compiler (mandatory: ring links C code)
 # ----------------------------------------------------------------------------
 if has_cmd cc || has_cmd gcc || has_cmd clang; then
     if has_cmd cc;    then ok "cc"    "$(cc    --version 2>/dev/null | head -1)"; fi
     if has_cmd gcc;   then ok "gcc"   "$(gcc   --version 2>/dev/null | head -1)"; fi
     if has_cmd clang; then ok "clang" "$(clang --version 2>/dev/null | head -1)"; fi
 else
-    err "C compiler" "no cc / gcc / clang found. Required for openssl-sys, ring, fips203."
+    err "C compiler" "no cc / gcc / clang found. Required for ring."
 fi
 
 # ----------------------------------------------------------------------------
-# 4. pkg-config (for backend-openssl on Linux/macOS, and several GUI features)
+# 4. pkg-config (for several GUI features on Linux/macOS)
 # ----------------------------------------------------------------------------
 case "$OS" in
     linux|macos)
         if has_cmd pkg-config; then
             ok "pkg-config" "$(pkg-config --version 2>/dev/null)"
         else
-            warn "pkg-config" "not found. Required for --features backend-openssl, gui-file-transfer, gui-notifications, gui-camera. Install via package manager (pkg-config / pkgconf)."
+            warn "pkg-config" "not found. Required for --features gui-file-transfer, gui-notifications, gui-camera. Install via package manager (pkg-config / pkgconf)."
         fi
         ;;
 esac
 
 # ----------------------------------------------------------------------------
-# 5. backend-openssl: system OpenSSL >= 3.5 for PQC
+# 5. Windows: NASM (ring's x86_64 assembly)
 # ----------------------------------------------------------------------------
-case "$OS" in
-    linux|macos)
-        if has_pkg openssl; then
-            OPENSSL_VER="$(pkg-config --modversion openssl 2>/dev/null)"
-            HIGHEST="$(printf '%s\n3.5.0\n' "$OPENSSL_VER" | sort -V | tail -1)"
-            if [ "$HIGHEST" = "$OPENSSL_VER" ] && [ "$OPENSSL_VER" != "3.5.0" ] || [ "$OPENSSL_VER" = "3.5.0" ]; then
-                ok "openssl (backend-openssl)" "$OPENSSL_VER (PQC-capable)"
-            else
-                warn "openssl (backend-openssl)" "$OPENSSL_VER < 3.5. --features backend-openssl will lack ML-KEM/ML-DSA. Use --features backend-openssl-vendored or backend-rustcrypto instead."
-            fi
-        else
-            warn "openssl (backend-openssl)" "not found via pkg-config. --features backend-openssl will fail to link. Install libssl-dev (Debian/Ubuntu), openssl-devel (Fedora/RHEL), or 'brew install openssl@3' (macOS)."
-        fi
-        ;;
-    windows)
-        warn "openssl (backend-openssl)" "system OpenSSL on Windows is unusual. Prefer --features backend-openssl-vendored."
-        ;;
-esac
-
-# ----------------------------------------------------------------------------
-# 6. backend-openssl-vendored: perl + (Windows: NASM)
-# ----------------------------------------------------------------------------
-if has_cmd perl; then
-    ok "perl (backend-openssl-vendored)" "$(perl -e 'print $^V' 2>/dev/null)"
-else
-    warn "perl (backend-openssl-vendored)" "not found. Required to build vendored OpenSSL 3.6.2 from source."
-fi
-
 case "$OS" in
     windows)
         if has_cmd nasm; then
-            ok "nasm (backend-openssl-vendored, Windows)" "$(nasm -v 2>/dev/null | head -1)"
+            ok "nasm (ring, Windows)" "$(nasm -v 2>/dev/null | head -1)"
         else
-            warn "nasm (backend-openssl-vendored, Windows)" "not found. Required for OpenSSL assembly on Windows."
+            warn "nasm (ring, Windows)" "not found. Required for ring's assembly on Windows."
         fi
         ;;
 esac
 
 # ----------------------------------------------------------------------------
-# 7. backend-rustcrypto: pure Rust, no extra OS dependencies (informational)
+# 6. backend-rustcrypto: pure Rust, no extra OS dependencies (informational)
 # ----------------------------------------------------------------------------
 ok "backend-rustcrypto" "pure Rust, no external system dependencies required"
 
 # ----------------------------------------------------------------------------
-# 8. GUI features: gui-file-transfer (rfd) — GTK3 on Linux
+# 7. GUI features: gui-file-transfer (rfd) — GTK3 on Linux
 # ----------------------------------------------------------------------------
 case "$OS" in
     linux)
@@ -148,7 +119,7 @@ case "$OS" in
 esac
 
 # ----------------------------------------------------------------------------
-# 9. GUI features: gui-notifications (notify-rust) — DBus on Linux
+# 8. GUI features: gui-notifications (notify-rust) — DBus on Linux
 # ----------------------------------------------------------------------------
 case "$OS" in
     linux)
@@ -161,7 +132,7 @@ case "$OS" in
 esac
 
 # ----------------------------------------------------------------------------
-# 10. GUI features: gui-camera (nokhwa) — GStreamer on Linux
+# 9. GUI features: gui-camera (nokhwa) — GStreamer on Linux
 # ----------------------------------------------------------------------------
 case "$OS" in
     linux)

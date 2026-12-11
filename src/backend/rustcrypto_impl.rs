@@ -135,7 +135,7 @@ impl HashBackend for RustCryptoHash {
             let sig_key = SigningKey::from(&sk_raw);
             let signature: Signature = sig_key
                 .sign_prehash(&hash_bytes)
-                .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+                .map_err(|e| CryptoError::Crypto(e.to_string()))?;
             Ok(signature.to_der().to_bytes().to_vec())
         }
         #[cfg(not(feature = "backend-rustcrypto"))]
@@ -189,12 +189,12 @@ pub fn generate_ecc_key_pair(curve_name: &str) -> Result<(Zeroizing<Vec<u8>>, Ve
         use rc_internal::*;
         if curve_name == "secp384r1" {
             let sk = <p384::SecretKey as p384::elliptic_curve::Generate>::try_generate()
-                .map_err(|e| CryptoError::OpenSSL(format!("P-384 key generation: {e}")))?;
-            let priv_der = sk.to_pkcs8_der().map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+                .map_err(|e| CryptoError::Crypto(format!("P-384 key generation: {e}")))?;
+            let priv_der = sk.to_pkcs8_der().map_err(|e| CryptoError::Crypto(e.to_string()))?;
             let pub_der = sk
                 .public_key()
                 .to_public_key_der()
-                .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+                .map_err(|e| CryptoError::Crypto(e.to_string()))?;
             return Ok((
                 Zeroizing::new(priv_der.to_bytes().to_vec()),
                 pub_der.as_bytes().to_vec(),
@@ -208,15 +208,15 @@ pub fn generate_ecc_key_pair(curve_name: &str) -> Result<(Zeroizing<Vec<u8>>, Ve
         }
         // OS RNG via getrandom; an RNG failure is an error, not a panic.
         let secret_key = <SecretKey as p256::elliptic_curve::Generate>::try_generate()
-            .map_err(|e| CryptoError::OpenSSL(format!("P-256 key generation: {e}")))?;
+            .map_err(|e| CryptoError::Crypto(format!("P-256 key generation: {e}")))?;
         let public_key = secret_key.public_key();
 
         let priv_der = secret_key
             .to_pkcs8_der()
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            .map_err(|e| CryptoError::Crypto(e.to_string()))?;
         let pub_der = public_key
             .to_public_key_der()
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            .map_err(|e| CryptoError::Crypto(e.to_string()))?;
 
         Ok((
             Zeroizing::new(priv_der.to_bytes().to_vec()),
@@ -251,9 +251,9 @@ pub fn ecc_dh(
         }
         let sk = SecretKey::from_pkcs8_der(my_priv_der)
             .or_else(|_| SecretKey::from_sec1_der(my_priv_der))
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            .map_err(|e| CryptoError::Crypto(e.to_string()))?;
         let pk = PublicKey::from_public_key_der(peer_pub_der)
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            .map_err(|e| CryptoError::Crypto(e.to_string()))?;
         let shared_secret = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
         Ok(Zeroizing::new(shared_secret.raw_secret_bytes().to_vec()))
     }
@@ -272,10 +272,10 @@ pub fn extract_public_key(priv_der: &[u8], _passphrase: Option<&str>) -> Result<
         use rc_internal::*;
         let sk = SecretKey::from_pkcs8_der(priv_der)
             .or_else(|_| SecretKey::from_sec1_der(priv_der))
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            .map_err(|e| CryptoError::Crypto(e.to_string()))?;
         let pk = sk.public_key();
         pk.to_public_key_der()
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))
+            .map_err(|e| CryptoError::Crypto(e.to_string()))
             .map(|d| d.as_bytes().to_vec())
     }
     #[cfg(not(feature = "backend-rustcrypto"))]
@@ -481,7 +481,7 @@ pub fn pqc_sign(algo: &str, raw_priv: &[u8], message: &[u8], ctx: &[u8]) -> Resu
                     .map_err(|_| CryptoError::PrivateKeyLoad("Invalid key".to_string()))?;
                 let res = sk
                     .try_sign(message, ctx)
-                    .map_err(|_| CryptoError::OpenSSL("Sign failed".to_string()))?
+                    .map_err(|_| CryptoError::Crypto("Sign failed".to_string()))?
                     .to_vec();
                 zeroize_bytes(&mut sk);
                 Ok(res)
@@ -494,7 +494,7 @@ pub fn pqc_sign(algo: &str, raw_priv: &[u8], message: &[u8], ctx: &[u8]) -> Resu
                     .map_err(|_| CryptoError::PrivateKeyLoad("Invalid key".to_string()))?;
                 let res = sk
                     .try_sign(message, ctx)
-                    .map_err(|_| CryptoError::OpenSSL("Sign failed".to_string()))?
+                    .map_err(|_| CryptoError::Crypto("Sign failed".to_string()))?
                     .to_vec();
                 zeroize_bytes(&mut sk);
                 Ok(res)
@@ -507,7 +507,7 @@ pub fn pqc_sign(algo: &str, raw_priv: &[u8], message: &[u8], ctx: &[u8]) -> Resu
                     .map_err(|_| CryptoError::PrivateKeyLoad("Invalid key".to_string()))?;
                 let res = sk
                     .try_sign(message, ctx)
-                    .map_err(|_| CryptoError::OpenSSL("Sign failed".to_string()))?
+                    .map_err(|_| CryptoError::Crypto("Sign failed".to_string()))?
                     .to_vec();
                 zeroize_bytes(&mut sk);
                 Ok(res)
@@ -603,7 +603,7 @@ pub fn pqc_encap(algo: &str, raw_pub: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Vec<
                 .map_err(|_| CryptoError::PublicKeyLoad("Invalid key".to_string()))?;
             let (ss, ct) = pk
                 .try_encaps()
-                .map_err(|_| CryptoError::OpenSSL("Encap failed".to_string()))?;
+                .map_err(|_| CryptoError::Crypto("Encap failed".to_string()))?;
             Ok((
                 Zeroizing::new(ss.into_bytes().to_vec()),
                 ct.into_bytes().to_vec(),
@@ -617,7 +617,7 @@ pub fn pqc_encap(algo: &str, raw_pub: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Vec<
                 .map_err(|_| CryptoError::PublicKeyLoad("Invalid key".to_string()))?;
             let (ss, ct) = pk
                 .try_encaps()
-                .map_err(|_| CryptoError::OpenSSL("Encap failed".to_string()))?;
+                .map_err(|_| CryptoError::Crypto("Encap failed".to_string()))?;
             Ok((
                 Zeroizing::new(ss.into_bytes().to_vec()),
                 ct.into_bytes().to_vec(),
@@ -631,7 +631,7 @@ pub fn pqc_encap(algo: &str, raw_pub: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Vec<
                 .map_err(|_| CryptoError::PublicKeyLoad("Invalid key".to_string()))?;
             let (ss, ct) = pk
                 .try_encaps()
-                .map_err(|_| CryptoError::OpenSSL("Encap failed".to_string()))?;
+                .map_err(|_| CryptoError::Crypto("Encap failed".to_string()))?;
             Ok((
                 Zeroizing::new(ss.into_bytes().to_vec()),
                 ct.into_bytes().to_vec(),
@@ -684,7 +684,7 @@ pub fn pqc_decap(
             .map_err(|_| CryptoError::Parameter("Invalid CT".to_string()))?;
             let ss = sk
                 .try_decaps(&ct)
-                .map_err(|_| CryptoError::OpenSSL("Decap failed".to_string()))?;
+                .map_err(|_| CryptoError::Crypto("Decap failed".to_string()))?;
             zeroize_bytes(&mut sk);
             Ok(Zeroizing::new(ss.into_bytes().to_vec()))
         } else if actual_len == 2400 {
@@ -702,7 +702,7 @@ pub fn pqc_decap(
             .map_err(|_| CryptoError::Parameter("Invalid CT".to_string()))?;
             let ss = sk
                 .try_decaps(&ct)
-                .map_err(|_| CryptoError::OpenSSL("Decap failed".to_string()))?;
+                .map_err(|_| CryptoError::Crypto("Decap failed".to_string()))?;
             zeroize_bytes(&mut sk);
             Ok(Zeroizing::new(ss.into_bytes().to_vec()))
         } else if actual_len == 3168 {
@@ -720,7 +720,7 @@ pub fn pqc_decap(
             .map_err(|_| CryptoError::Parameter("Invalid CT".to_string()))?;
             let ss = sk
                 .try_decaps(&ct)
-                .map_err(|_| CryptoError::OpenSSL("Decap failed".to_string()))?;
+                .map_err(|_| CryptoError::Crypto("Decap failed".to_string()))?;
             zeroize_bytes(&mut sk);
             Ok(Zeroizing::new(ss.into_bytes().to_vec()))
         } else {

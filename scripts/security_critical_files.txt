@@ -25,9 +25,9 @@
 #  during the p2p abstraction refactor. src/network/tcp.rs was dropped from the
 #  list when the deprecated TCP transport was deleted -- iroh is the only
 #  transport now. That was an INTENTIONAL deletion, not the silent drift #24
-#  guards against: the file no longer exists.)
+#  guards against: the file no longer exists. src/backend/openssl_impl.rs
+#  went the same way when the OpenSSL backend was removed in 2026-12.)
 src/backend/mod.rs
-src/backend/openssl_impl.rs
 src/backend/rustcrypto_impl.rs
 src/p2p/backend/iroh.rs
 src/p2p/processor.rs

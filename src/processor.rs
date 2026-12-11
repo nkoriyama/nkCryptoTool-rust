@@ -587,7 +587,7 @@ impl CryptoProcessor {
             Ok::<Box<dyn CryptoStrategy>, CryptoError>(strategy)
         })
         .await
-        .map_err(|e| CryptoError::OpenSSL(format!("Blocking task failed: {}", e)))?
+        .map_err(|e| CryptoError::Crypto(format!("Blocking task failed: {}", e)))?
     }
 
     // allow(clippy::too_many_arguments): each parameter is a distinct, required
@@ -738,7 +738,7 @@ impl CryptoProcessor {
         .await
         .map_err(|e| {
             let _ = std::fs::remove_file(&temp_output_path);
-            CryptoError::OpenSSL(format!("Blocking task failed: {}", e))
+            CryptoError::Crypto(format!("Blocking task failed: {}", e))
         })?;
 
         match res {

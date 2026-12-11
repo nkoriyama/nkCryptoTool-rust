@@ -7,7 +7,7 @@
 > ### 開発・保守ポリシー
 >
 > - **新規開発・機能追加は本 Rust 版で行います**。
->   - 性能最適化 (C++ 版同等のスループット — 実測値は「パフォーマンス」節)
+>   - 性能最適化 (実測値は「パフォーマンス」節)
 >   - チャットモード、keyring allowlist（per-service grants）、PeerId ベース DoS 防御
 >   - Lazy Loading 秘密鍵によるメモリダンプ攻撃耐性
 >   - ASN.1 構造的パースによる堅牢な鍵検証
@@ -157,12 +157,10 @@ confined shell と path-jail された scp を張るまでを 4 ステップで�
     * **ChaCha20-Poly1305**: ハードウェア支援がない低電力デバイスや古い CPU 環境において、AES を上回る高速なソフトウェア処理が可能です。
     * 実行時に `--aead-algo` オプションで動的に切り替え可能。
 * **デジタル署名・検証**: ファイルの改ざんを検出し、作成者を証明できます。
-* **マルチバックエンド構成**:
-    * **OpenSSL** (デフォルト): OpenSSL 3.5+ のネイティブ PQC (ML-KEM/ML-DSA) サポートを利用。
-    * **RustCrypto** (純 Rust): 外部 C ライブラリ非依存で `fips203` / `fips204` 等を採用。コンテナや監査重視環境に最適。
+* **純 Rust の暗号実装**: RustCrypto 系のクレートと `fips203` / `fips204` 等を採用し、外部 C 暗号ライブラリに依存しません。OpenSSL バックエンドは 2026-12 に削除しました（それで作った鍵・暗号文・署名はそのまま使えます —「暗号バックエンド」節）。
 * **ECC (楕円曲線暗号) & PQC (耐量子計算機暗号)**: NIST 標準の P-256、ML-KEM (FIPS 203)、ML-DSA (FIPS 204) に対応。さらに RFC 9180 の設計思想に基づき PQC + ECC を組み合わせた **ハイブリッド暗号** もサポート。
 * **TPM (Trusted Platform Module) による秘密鍵の保護**: 秘密鍵をマシンのハードウェア (TPM 2.0) に紐付けて安全にラッピング保存。原本からの再ラッピングやアンラップにも対応。
-* **超高速ストリーミング処理**: 同期 I/O パイプラインとバッファ再利用設計により、大きなファイルでも安定した高スループット (OpenSSL backend の暗号化で **~3.2 GiB/s**、2026-07 実測 — 「パフォーマンス」節) を実現。チャンク処理のため RSS は入力サイズに依らず常時 10 MiB 程度です。
+* **超高速ストリーミング処理**: 同期 I/O パイプラインとバッファ再利用設計により、大きなファイルでも安定した高スループット (暗号化 **~1.8 GiB/s**、VAES 変種で ~2.2 GiB/s、2026-07 実測 — 「パフォーマンス」節) を実現。チャンク処理のため RSS は入力サイズに依らず常時 10 MiB 程度です。
 * **セキュアな P2P ネットワークモード (Iroh)**: [Iroh](https://iroh.computer/) トランスポートによる強力な接続性。
     * **自動 NAT 越え**: ポート開放不要。リレーサーバーによる確実な疎通。
     * **NodeId ベースのアドレッシング**: IP の露出を最小限に。
@@ -233,30 +231,14 @@ Iroh トランスポート + V3.1 PQC ハンドシェイクによるチャット
 
 ユーザー空間で動作する暗号化アプリケーションにおける**実用的なセキュリティ境界**を体現した設計となっています。
 
-## **マルチバックエンド・アーキテクチャ**
+## **暗号バックエンド**
 
-本ツールは、用途に応じて 2 つの暗号エンジンを切り替えてビルドできます。**どちらのバックエンドで作成された鍵や暗号化データも、もう一方のバックエンドで相互に利用可能です。**
+暗号処理は純 Rust の RustCrypto 系クレート (`backend-rustcrypto`, 既定で唯一のバックエンド) で行います。外部の C 暗号ライブラリは要りません。
 
-| バックエンド | 特徴 | 推奨ユースケース |
-| :--- | :--- | :--- |
-| **RustCrypto** (デフォルト, 純 Rust) | 外部 C ライブラリ非依存。`fips203` / `fips204` クレート使用。バルク AEAD のスループットは OpenSSL より低い（下記注参照）。 | コンテナ、OpenSSL 未導入環境、セキュリティ監査重視、モバイル |
-| **OpenSSL** | 高度に最適化されたアセンブリ実装。OpenSSL 3.5+ で PQC (ML-KEM/ML-DSA) もネイティブサポート。大容量ファイル暗号化が最速。 | サーバー、大規模データ処理、既存の C++ 版との併用 |
-| **OpenSSL (Vendored)** | **[NEW]** OpenSSL 3.6 系（現在 3.6.3）をソースからビルドして静的リンク。環境依存を排除。 | Windows、古い Linux (Ubuntu 24.04 等)、静的バイナリ配布 |
+以前は OpenSSL バックエンド (`backend-openssl` / `backend-openssl-vendored`) も選べましたが、2026-12 に削除しました。配布バイナリは以前から RustCrypto 版だけです。
 
-## **バックエンド選択ガイド**
-
-デフォルトの `backend-rustcrypto` は依存ゼロで全プラットフォームで動作するため、**まずはデフォルトのままで問題ありません**。下表は「あえて OpenSSL を選ぶ理由」がある場合の指針です。
-
-| 目的 / 環境 | 推奨 backend |
-|---|---|
-| 既定（依存ゼロ・全 OS・モバイル・監査重視） | `backend-rustcrypto`（デフォルト） |
-| 大規模データ / サーバーで最大スループット（system OpenSSL 3.5+ あり） | `backend-openssl` |
-| 上記の性能を環境非依存・静的バイナリで得たい | `backend-openssl-vendored` |
-| 既存の C++ 版と鍵・暗号データを密に併用 | `backend-openssl` / `-vendored` |
-
-> 注: system OpenSSL が 3.5 未満の環境（Ubuntu 24.04 / Debian 12 / RHEL 9 等）で OpenSSL を使う場合は、PQC keygen が失敗するため `backend-openssl-vendored` を選んでください。
->
-> 性能注: バルクファイル暗号化のスループットは OpenSSL が上回ります。2026-07 の実測（4 GiB, tmpfs, AES-256-GCM — 下記「パフォーマンス」節）で OpenSSL は暗号化で約 1.8 倍・復号で約 2.3 倍高速でした（RustCrypto 側は aes-gcm 0.11 世代への移行で以前の約 2.6 倍・3.7 倍差から縮小）。数十 GB 規模を日常的に扱う用途では引き続き OpenSSL 系を推奨します。デフォルトの RustCrypto は依存ゼロ・移植性を優先した選択です。
+* **互換性**: OpenSSL バックエンドで作った鍵・暗号文・署名は、変換なしでそのまま使えます。OpenSSL 版で生成したファイルを `tests/fixtures/openssl_backend/` に固定し、RustCrypto 版が復号・検証できることをテストで常時確かめています。
+* **性能**: バルクファイル暗号化のスループットは OpenSSL バックエンドより低くなりました（2026-07 実測、4 GiB・tmpfs で暗号化 約 3.1 → 1.8 GiB/s、復号 約 2.5 → 1.1 GiB/s。「パフォーマンス」節）。実ストレージでは書き込み帯域が先に律速になるため、差は縮まります。
 
 ## **インストール**
 
@@ -269,7 +251,7 @@ cargo install nkct --locked
 実行ファイルは `~/.cargo/bin/nkct` に入ります。
 `--locked` を付けると、リリース時に検証された `Cargo.lock` の依存バージョンがそのまま使われます。
 
-デフォルトは純 Rust バックエンド (`backend-rustcrypto`) で、OpenSSL も C コンパイラも要りません。
+暗号は純 Rust 実装 (`backend-rustcrypto`) で、OpenSSL は要りません。
 GUI が要る場合は `cargo install nkct --locked --features gui`。
 
 > **Rust 1.96.1 以上が必要です。** `rust-toolchain.toml` と `Cargo.toml` の `rust-version` が
@@ -347,45 +329,12 @@ Containerfile を選びます（各ファイルが 1 アーキテクチャ分の
 
 * **Rust**: 1.96.1 以上 (Edition 2021)。`rust-toolchain.toml` がこのバージョンを固定しており、
   リリースバイナリもこれでビルドされます。`Cargo.toml` の `rust-version` も同じ値です。
-* **OpenSSL バックエンド使用時**: OpenSSL **3.0 以降** (PQC を使う場合は **3.5 以降** を強く推奨)
 * **TPM 機能を使用する場合**: `tpm2-tools` パッケージ
 
 ### **ビルド手順**
 
-#### **1. OpenSSL バックエンド**
-ビルドには OpenSSL 3.0 以降の開発用ライブラリが必要です。デフォルトは RustCrypto なので、OpenSSL を使うには `--no-default-features --features backend-openssl` を明示します。
-
-* **Ubuntu/Debian:**
-    ```bash
-    sudo apt update && sudo apt install build-essential libssl-dev
-    cargo build --release --no-default-features --features backend-openssl
-    ```
-* **Fedora/RHEL:**
-    ```bash
-    sudo dnf install gcc openssl-devel
-    cargo build --release --no-default-features --features backend-openssl
-    ```
-* **macOS (Homebrew):**
-    ```bash
-    brew install openssl@3
-    cargo build --release --no-default-features --features backend-openssl
-    ```
-
-ビルド成果物: `target/release/nkct`
-
-#### **2. OpenSSL バックエンド (Vendored/静的リンク)**
-OpenSSL 3.6 系（現在 3.6.3）をソースからビルドし、バイナリに静的リンクします。OpenSSL 4.0 はまだ使えません（ビルドを行う `openssl-sys` が 3.x のソースにしか対応していないため）。システム側の OpenSSL に依存したくない場合や Windows でのビルドに使用します。
-
-**要件:** Perl 5.10+, Cコンパイラ, (Windows のみ) NASM
-
-```bash
-cargo build --release --no-default-features --features backend-openssl-vendored
-```
-
-※ 初回ビルドには 10〜15 分程度かかります。
-
-#### **3. 純 Rust バックエンド (RustCrypto, Default)**
-外部の C ライブラリに依存せず、Cargo のみでビルド可能です。デフォルトバックエンドなので、フラグなしの `cargo build --release` でもこの構成になります。
+#### **1. 標準ビルド**
+外部の C 暗号ライブラリに依存せず、Cargo のみでビルドできます。
 
 ```bash
 cargo build --release
@@ -393,9 +342,9 @@ cargo build --release
 cargo build --release --no-default-features --features backend-rustcrypto
 ```
 
-ビルド成果物: `target/release/nkct` (RustCrypto バックエンド版)
+ビルド成果物: `target/release/nkct`
 
-#### **4. GUI 機能の有効化**
+#### **2. GUI 機能の有効化**
 GUI 機能（Slint）を有効にしてビルドする場合は、`gui` フィーチャを指定します。
 
 ```bash
@@ -1025,7 +974,7 @@ sequenceDiagram
 
 ## **鍵の互換性と標準フォーマット**
 
-本ツールで生成される鍵ペアは、異なる実装 (C++ 版/Rust 版) や異なるバックエンド (OpenSSL/wolfSSL/RustCrypto) の間で、**変換なしにそのまま相互利用可能**です。
+本ツールで生成される鍵ペアは、異なる実装 (C++ 版/Rust 版) の間で、また Rust 版の旧 OpenSSL バックエンドで作ったものも含めて、**変換なしにそのまま相互利用可能**です。
 
 ### **1. ECC (楕円曲線暗号)**
 
@@ -1176,12 +1125,13 @@ packet-beta
 4.0 GiB のランダムデータを用いた **2026-07 再計測**のベンチマーク結果
 (Ryzen 7 9800X3D / Linux / tmpfs / system OpenSSL 3.6.3, 全6構成を無負荷・直列で各3反復)。
 v3 `ChunkedAead` 形式 + バッファ再利用最適化を適用した現行コードの値。
+OpenSSL の3行は 2026-12 に削除したバックエンドの当時の値で、比較のために残しています。
 
 | バックエンド | モード | 暗号化 | 復号 ※ |
 | :--- | :--- | :--- | :--- |
-| **OpenSSL (Rust)** | ECC (P-256) | ~3.1 GiB/s | ~2.5 GiB/s |
-| **OpenSSL (Rust)** | PQC (ML-KEM-768) | ~3.2 GiB/s | ~2.5 GiB/s |
-| **OpenSSL (Rust)** | Hybrid (ML-KEM + P-256) | ~3.1 GiB/s | ~2.4 GiB/s |
+| OpenSSL (削除済み・参考) | ECC (P-256) | ~3.1 GiB/s | ~2.5 GiB/s |
+| OpenSSL (削除済み・参考) | PQC (ML-KEM-768) | ~3.2 GiB/s | ~2.5 GiB/s |
+| OpenSSL (削除済み・参考) | Hybrid (ML-KEM + P-256) | ~3.1 GiB/s | ~2.4 GiB/s |
 | **RustCrypto (Rust)** | ECC (P-256) | ~1.8 GiB/s | ~1.1 GiB/s |
 | **RustCrypto (Rust)** | PQC (ML-KEM-768) | ~1.8 GiB/s | ~1.1 GiB/s |
 | **RustCrypto (Rust)** | Hybrid | ~1.8 GiB/s | ~1.1 GiB/s |
@@ -1226,7 +1176,7 @@ v3 `ChunkedAead` 形式 + バッファ再利用最適化を適用した現行コ
   read+write コピーは ~4.2 GiB/s — 暗号化 3.2 は書き込み律速側、Pass 1 の 8.0 は
   生 AEAD 21 の下でチャンク処理+read コストを払った値として整合する。
   「2 パス化で常に半減する」は暗号計算律速の場合のみ成り立つ。
-* **実用上の帰結 — OpenSSL バックエンドの上限はストレージ**: 生 AEAD (~21 GiB/s) は
+* **参考 — 削除した OpenSSL バックエンドの上限はストレージだった**: 生 AEAD (~21 GiB/s) は
   I/O 天井 (tmpfs 純コピー ~4.2 GiB/s) の 5 倍速く、暗号化 3.2 は純コピーの 75% —
   つまり OpenSSL バックエンドは AEAD 律速ではなく **I/O 律速**で、AES はほぼ無料で
   乗っている。実ストレージ (NVMe 以下) ではさらに I/O 側に寄るため、**速度が必要なら
@@ -1249,8 +1199,9 @@ v3 `ChunkedAead` 形式 + バッファ再利用最適化を適用した現行コ
   `--encrypt --recipient-keybundle` を実装。C++ 生成 bundle を Rust が指紋 pin + self-sig +
   keybind まで検証、逆に Rust 生成 bundle を C++ が検証して暗号化 — 全モードで往復確認済み
   (誤 pin・改ざん・期限切れは双方向で拒否)。ML-DSA の FIPS 204 context-string まで一致。
-* **Rust 版内のクロスバックエンド復号 — 互換**: OpenSSL バックエンドで暗号化したファイルを
-  RustCrypto バックエンドで復号 (およびその逆) 可能。CI の interop テストで常時検証。
+* **削除した OpenSSL バックエンドの出力 — 互換**: OpenSSL バックエンドで作った鍵・暗号文・
+  署名は RustCrypto 版でそのまま使える。OpenSSL 版の出力を `tests/fixtures/openssl_backend/`
+  に固定し、CI のテストで常時検証。
 * **暗号文 (NKCT v3) の C++ ↔ Rust — 双方向互換 (2026-07-16 復旧)**: C++ 版に v3 ChunkedAead
   を実装し、暗号ファイルの直接交換を全モード (ECC/PQC/Hybrid) で復活させた。C++ 暗号化→Rust
   復号、Rust 暗号化→C++ 復号とも実機往復で確認済み (改ざん・チャンク切り詰め検出、C++ 側 2 パス
@@ -1280,7 +1231,6 @@ See the [LICENSE.txt](LICENSE.txt) file for details.
 
 本実装は以下の主要ライブラリに依存しています。すべて寛容なライセンスで配布されています:
 
-* `openssl` / `openssl-sys`: Apache-2.0 OR MIT
 * `fips203` / `fips204`: Apache-2.0 (NIST 標準実装)
 * `pkcs8` / `spki` / `der`: Apache-2.0 OR MIT (RustCrypto)
 * `tokio`: MIT

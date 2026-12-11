@@ -1239,8 +1239,6 @@ impl NetworkProcessor {
                     }
 
                     let mut nonce = Zeroizing::new(vec![0u8; 12]);
-                    #[cfg(feature = "backend-openssl")]
-                    openssl::rand::rand_bytes(&mut nonce).map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
                     #[cfg(feature = "backend-rustcrypto")]
                     {
                         use rand_core::{RngCore, OsRng};
