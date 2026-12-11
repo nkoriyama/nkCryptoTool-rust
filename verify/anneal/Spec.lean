@@ -2,11 +2,13 @@
 Specification of src/strategy/v3_layout.rs (SPEC §16.3, v3 chunk framing).
 
 Every name used here comes from Anneal's trusted MIR semantics
-(`Trusted.MirSemantics`); the proof's own lemmas are not trusted.
+(`Trusted.MirSemantics`) or from the hand-written model's functions in ModelCore.lean
+(namespace `NkctV3`); the proof's own lemmas are not trusted.
 -/
 module
 prelude
 public import Trusted.MirSemantics
+public import ModelCore
 
 @[expose] public section
 
@@ -164,10 +166,109 @@ def u32FromLePost (p : Program) : Prop :=
                 (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩, q.callerMem⟩)
       | _ => False
 
+/- The bridge to the hand-written model.
+
+The posts above state each result directly. The ones below state the same
+calls in terms of the model's `NkctV3.buildNonce`, `buildAad` and
+`validateChunkSize`, so that the model's theorems about those functions are
+theorems about the Rust code; and they state, for two calls, the uniqueness
+that a nonce and an AAD exist for. -/
+
+/-- A model byte list as `u8` values. -/
+def bytes (xs : List Nat) : List Val := xs.map u8
+
+/-- `build_nonce` computes the model's `buildNonce`: on every valid call the
+    reference points at 8 bytes `xs`, the counter is below `2^32`, and the
+    call returns exactly `buildNonce xs counter`. -/
+def nonceModelPost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 0 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [.ptr pv, .scalar c] =>
+        ∃ aid xs, pv.allocId = some aid ∧ xs.length = 8 ∧ (∀ x, x ∈ xs → x < 256) ∧
+          c.bits.toNat < NkctV3.U32_BOUND ∧
+          loadIndirectV2 (entryMemoryWithCaller q.callerMem) T8 ⟨aid, pv.offsetBytes.toNat⟩ =
+            .ok (some (.array (bytes xs))) ∧
+          SatisfiesPostV2 (entryProgForBody p 0) q
+            (fun o => o = .returned ⟨.array (bytes (NkctV3.buildNonce xs c.bits.toNat)), q.callerMem⟩)
+      | _ => False
+
+/-- `build_aad` computes the model's `buildAad`: on every valid call the
+    reference points at 16 bytes `xs`, the counter is below `2^32`, and the
+    call returns exactly `buildAad xs counter flags`. -/
+def aadModelPost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 1 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [.ptr pv, .scalar c, .scalar f] =>
+        ∃ aid xs, pv.allocId = some aid ∧ xs.length = 16 ∧ (∀ x, x ∈ xs → x < 256) ∧
+          c.bits.toNat < NkctV3.U32_BOUND ∧ f.bits.toNat < 256 ∧
+          loadIndirectV2 (entryMemoryWithCaller q.callerMem) T16 ⟨aid, pv.offsetBytes.toNat⟩ =
+            .ok (some (.array (bytes xs))) ∧
+          SatisfiesPostV2 (entryProgForBody p 1) q
+            (fun o => o = .returned
+              ⟨.array (bytes (NkctV3.buildAad xs c.bits.toNat f.bits.toNat)), q.callerMem⟩)
+      | _ => False
+
+/-- `chunk_size_ok` computes the model's `validateChunkSize`. -/
+def chunkModelPost (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 4 with
+  | none => False
+  | some body =>
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      match q.args with
+      | [.scalar n] =>
+        SatisfiesPostV2 (entryProgForBody p 4) q
+          (fun o => o = .returned ⟨.bool (NkctV3.validateChunkSize n.bits.toNat), q.callerMem⟩)
+      | _ => False
+
+/-- Two valid calls of `build_nonce` that return the same nonce were given
+    the same 8 prefix bytes and the same counter. -/
+def nonceUnique (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 0 with
+  | none => False
+  | some body =>
+    ∀ q1 q2 : Query, ValidEntryArgsV2 body q1 → ValidEntryArgsV2 body q2 →
+      match q1.args, q2.args with
+      | [.ptr pv1, .scalar c1], [.ptr pv2, .scalar c2] =>
+        ∀ a1 a2 ps1 ps2 v m1 m2, pv1.allocId = some a1 → pv2.allocId = some a2 →
+          loadIndirectV2 (entryMemoryWithCaller q1.callerMem) T8 ⟨a1, pv1.offsetBytes.toNat⟩ =
+            .ok (some (.array ps1)) →
+          loadIndirectV2 (entryMemoryWithCaller q2.callerMem) T8 ⟨a2, pv2.offsetBytes.toNat⟩ =
+            .ok (some (.array ps2)) →
+          BehaviorV2 (entryProgForBody p 0) q1 (.returned ⟨v, m1⟩) →
+          BehaviorV2 (entryProgForBody p 0) q2 (.returned ⟨v, m2⟩) →
+          ps1 = ps2 ∧ c1.bits = c2.bits
+      | _, _ => True
+
+/-- Two valid calls of `build_aad` that return the same AAD were given the
+    same 16 session-id bytes, the same counter and the same flags. -/
+def aadUnique (p : Program) : Prop :=
+  match Trusted.MirSemantics.getElem? p.bodies 1 with
+  | none => False
+  | some body =>
+    ∀ q1 q2 : Query, ValidEntryArgsV2 body q1 → ValidEntryArgsV2 body q2 →
+      match q1.args, q2.args with
+      | [.ptr pv1, .scalar c1, .scalar f1], [.ptr pv2, .scalar c2, .scalar f2] =>
+        ∀ a1 a2 ps1 ps2 v m1 m2, pv1.allocId = some a1 → pv2.allocId = some a2 →
+          loadIndirectV2 (entryMemoryWithCaller q1.callerMem) T16 ⟨a1, pv1.offsetBytes.toNat⟩ =
+            .ok (some (.array ps1)) →
+          loadIndirectV2 (entryMemoryWithCaller q2.callerMem) T16 ⟨a2, pv2.offsetBytes.toNat⟩ =
+            .ok (some (.array ps2)) →
+          BehaviorV2 (entryProgForBody p 1) q1 (.returned ⟨v, m1⟩) →
+          BehaviorV2 (entryProgForBody p 1) q2 (.returned ⟨v, m2⟩) →
+          ps1 = ps2 ∧ c1.bits = c2.bits ∧ f1.bits = f2.bits
+      | _, _ => True
+
 def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
     noncePost p ∧ aadPost p ∧ encodePost p ∧ prefixOkPost p ∧ chunkSizePost p ∧
-      fieldFitsPost p ∧ u32FromLePost p⟩
+      fieldFitsPost p ∧ u32FromLePost p ∧
+      nonceModelPost p ∧ aadModelPost p ∧ chunkModelPost p ∧ nonceUnique p ∧ aadUnique p⟩
 
 end Spec
 

@@ -25,6 +25,11 @@
     "source_root": ".",
     "sources": [
       {
+        "module": "ModelCore",
+        "path": "ModelCore.lean",
+        "role": "specification"
+      },
+      {
         "module": "Spec",
         "path": "Spec.lean",
         "role": "specification"
@@ -32,6 +37,11 @@
       {
         "module": "Proof",
         "path": "Proof.lean",
+        "role": "proof"
+      },
+      {
+        "module": "Model",
+        "path": "Model.lean",
         "role": "proof"
       }
     ]

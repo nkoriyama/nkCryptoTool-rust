@@ -8,7 +8,9 @@ import Init.Data.Nat.Lemmas
 import Init.Data.UInt.Lemmas
 import Init.Data.Int.Lemmas
 import Init.Omega
+import Init.Data.List.Lemmas
 import Spec
+import Model
 public import Expected
 import Anneal.MirWp.Scalars
 import Anneal.MirSymExec.V2.Soundness
@@ -678,6 +680,15 @@ theorem ptr_inv_16 (v : Val) (h : checkValV2 v (.ref .shared T16) = true) : ∃ 
     | some v => contradiction
   | _ => first | contradiction | exact absurd h (by decide)
 
+namespace Bridge
+
+theorem bytes_u8 (b : BitVec 128) : Spec.u8 b.toNat = .scalar ⟨.i8, false, b⟩ := by
+  unfold Spec.u8; rw [ofNat_toNat]
+
+theorem beBytes_model (n : Nat) : Spec.beBytes n = Spec.bytes (NkctV3.u32ToBeBytes n) := rfl
+
+end Bridge
+
 namespace Nonce
 
 noncomputable abbrev P := entryProgForBody Captured.program 0
@@ -754,14 +765,22 @@ theorem holds (p : PtrVal) (b0 b1 b2 b3 b4 b5 b6 b7 b : BitVec 128) (cm : Caller
 
 theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_0 q) :
     WellFormedV2 P q ∧
-    match q.args with
+    (match q.args with
     | [.ptr pv, .scalar c] =>
       ∃ aid ps, pv.allocId = some aid ∧
         loadIndirectV2 (entryMemoryWithCaller q.callerMem) T8 ⟨aid, pv.offsetBytes.toNat⟩ =
           .ok (some (.array ps)) ∧
         SatisfiesPostV2 P q (fun o => o = .returned ⟨.array (ps ++ Spec.beBytes c.bits.toNat), q.callerMem⟩) ∧
           BehaviorV2 P q (.returned ⟨.array (ps ++ Spec.beBytes c.bits.toNat), q.callerMem⟩)
-    | _ => False := by
+    | _ => False) ∧
+    (match q.args with
+    | [.ptr pv, .scalar c] =>
+      ∃ aid xs, pv.allocId = some aid ∧ xs.length = 8 ∧ (∀ x ∈ xs, x < 256) ∧
+        c.bits.toNat < NkctV3.U32_BOUND ∧
+        loadIndirectV2 (entryMemoryWithCaller q.callerMem) T8 ⟨aid, pv.offsetBytes.toNat⟩ =
+          .ok (some (.array (Spec.bytes xs))) ∧
+        SatisfiesPostV2 P q (fun o => o = .returned ⟨.array (Spec.bytes (NkctV3.buildNonce xs c.bits.toNat)), q.callerMem⟩)
+    | _ => False) := by
   have hCM := hValid.1
   have hArgs := hValid.2.1
   have hRefs := hValid.2.2.1
@@ -807,7 +826,22 @@ theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_0 q) :
           | 1, _ => ⟨_, rfl⟩
           | k + 2, hk => absurd hk (by show ¬ (k + 2 < 2); omega))
         tree_eq (fun _ _ _ h => h.elim) (fun _ _ _ _ _ _ h => h.elim) hH
-      exact ⟨hR.1, aid, _, hA, hLoad, hR.2.2, hR.2.1⟩
+      have hPS : [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩, .scalar ⟨.i8, false, b7⟩] = Spec.bytes [b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6.toNat, b7.toNat] := by
+        simp only [Spec.bytes, List.map_cons, List.map_nil, Bridge.bytes_u8]
+      have hRet : Spec.bytes (NkctV3.buildNonce [b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6.toNat, b7.toNat] b.toNat) = [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩, .scalar ⟨.i8, false, b7⟩] ++ Spec.beBytes b.toNat := by
+        rw [hPS]
+        simp only [NkctV3.buildNonce, Spec.bytes, List.map_append, List.map_cons, List.map_nil,
+          Bridge.beBytes_model, Bridge.bytes_u8]
+      have hL2 := hLoad
+      rw [hPS] at hL2
+      have hS2 := hR.2.2
+      rw [← hRet] at hS2
+      refine ⟨hR.1, ⟨aid, _, hA, hLoad, hR.2.2, hR.2.1⟩,
+        ⟨aid, [b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6.toNat, b7.toNat], hA, rfl, ?_, tb_lt .i32 b hw, hL2, hS2⟩⟩
+      intro x hx
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      obtain rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl := hx
+      all_goals (apply tb_lt .i8; assumption)
     | [], h, _ => exact absurd h (by decide)
     | [a0], h, _ =>
       change (checkValV2 a0 _ && false) = true at h
@@ -911,14 +945,22 @@ theorem holds (p : PtrVal) (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b1
 
 theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_1 q) :
     WellFormedV2 P q ∧
-    match q.args with
+    (match q.args with
     | [.ptr pv, .scalar c, .scalar f] =>
       ∃ aid ps, pv.allocId = some aid ∧
         loadIndirectV2 (entryMemoryWithCaller q.callerMem) T16 ⟨aid, pv.offsetBytes.toNat⟩ =
           .ok (some (.array ps)) ∧
         SatisfiesPostV2 P q (fun o => o = .returned ⟨.array (ps ++ Spec.beBytes c.bits.toNat ++ [.scalar f]), q.callerMem⟩) ∧
           BehaviorV2 P q (.returned ⟨.array (ps ++ Spec.beBytes c.bits.toNat ++ [.scalar f]), q.callerMem⟩)
-    | _ => False := by
+    | _ => False) ∧
+    (match q.args with
+    | [.ptr pv, .scalar c, .scalar f] =>
+      ∃ aid xs, pv.allocId = some aid ∧ xs.length = 16 ∧ (∀ x ∈ xs, x < 256) ∧
+        c.bits.toNat < NkctV3.U32_BOUND ∧ f.bits.toNat < 256 ∧
+        loadIndirectV2 (entryMemoryWithCaller q.callerMem) T16 ⟨aid, pv.offsetBytes.toNat⟩ =
+          .ok (some (.array (Spec.bytes xs))) ∧
+        SatisfiesPostV2 P q (fun o => o = .returned ⟨.array (Spec.bytes (NkctV3.buildAad xs c.bits.toNat f.bits.toNat)), q.callerMem⟩)
+    | _ => False) := by
   have hCM := hValid.1
   have hArgs := hValid.2.1
   have hRefs := hValid.2.2.1
@@ -975,7 +1017,22 @@ theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_1 q) :
           | 2, _ => ⟨_, rfl⟩
           | k + 3, hk => absurd hk (by show ¬ (k + 3 < 3); omega))
         tree_eq (fun _ _ _ h => h.elim) (fun _ _ _ _ _ _ h => h.elim) hH
-      exact ⟨hR.1, aid, _, hA, hLoad, hR.2.2, hR.2.1⟩
+      have hPS : [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩, .scalar ⟨.i8, false, b7⟩, .scalar ⟨.i8, false, b8⟩, .scalar ⟨.i8, false, b9⟩, .scalar ⟨.i8, false, b10⟩, .scalar ⟨.i8, false, b11⟩, .scalar ⟨.i8, false, b12⟩, .scalar ⟨.i8, false, b13⟩, .scalar ⟨.i8, false, b14⟩, .scalar ⟨.i8, false, b15⟩] = Spec.bytes [b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6.toNat, b7.toNat, b8.toNat, b9.toNat, b10.toNat, b11.toNat, b12.toNat, b13.toNat, b14.toNat, b15.toNat] := by
+        simp only [Spec.bytes, List.map_cons, List.map_nil, Bridge.bytes_u8]
+      have hRet : Spec.bytes (NkctV3.buildAad [b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6.toNat, b7.toNat, b8.toNat, b9.toNat, b10.toNat, b11.toNat, b12.toNat, b13.toNat, b14.toNat, b15.toNat] b.toNat f.toNat) = [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩, .scalar ⟨.i8, false, b4⟩, .scalar ⟨.i8, false, b5⟩, .scalar ⟨.i8, false, b6⟩, .scalar ⟨.i8, false, b7⟩, .scalar ⟨.i8, false, b8⟩, .scalar ⟨.i8, false, b9⟩, .scalar ⟨.i8, false, b10⟩, .scalar ⟨.i8, false, b11⟩, .scalar ⟨.i8, false, b12⟩, .scalar ⟨.i8, false, b13⟩, .scalar ⟨.i8, false, b14⟩, .scalar ⟨.i8, false, b15⟩] ++ Spec.beBytes b.toNat ++ [.scalar ⟨.i8, false, f⟩] := by
+        rw [hPS]
+        simp only [NkctV3.buildAad, Spec.bytes, List.map_append, List.map_cons, List.map_nil,
+          Bridge.beBytes_model, Bridge.bytes_u8]
+      have hL2 := hLoad
+      rw [hPS] at hL2
+      have hS2 := hR.2.2
+      rw [← hRet] at hS2
+      refine ⟨hR.1, ⟨aid, _, hA, hLoad, hR.2.2, hR.2.1⟩,
+        ⟨aid, [b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6.toNat, b7.toNat, b8.toNat, b9.toNat, b10.toNat, b11.toNat, b12.toNat, b13.toNat, b14.toNat, b15.toNat], hA, rfl, ?_, tb_lt .i32 b hw, tb_lt .i8 f hf, hL2, hS2⟩⟩
+      intro x hx
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      obtain rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl := hx
+      all_goals (apply tb_lt .i8; assumption)
     | [], h, _ => exact absurd h (by decide)
     | [a0], h, _ =>
       change (checkValV2 a0 _ && false) = true at h
@@ -1583,6 +1640,148 @@ theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_6 q) :
 
 end U32FromLe
 
+namespace Bridge
+
+def val8 : Val → Nat
+  | .scalar s => s.bits.toNat
+  | _ => 0
+
+theorem val8_u8 (x : Nat) (h : x < 256) : val8 (Spec.u8 x) = x := by
+  show (BitVec.ofNat 128 x).toNat = x
+  rw [BitVec.toNat_ofNat]
+  exact Nat.mod_eq_of_lt (Nat.lt_trans h (by decide))
+
+theorem unbytes (xs : List Nat) (h : ∀ x ∈ xs, x < 256) : (Spec.bytes xs).map val8 = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    show val8 (Spec.u8 x) :: (Spec.bytes xs).map val8 = x :: xs
+    rw [val8_u8 x (h x (List.mem_cons_self ..)), ih (fun y hy => h y (List.mem_cons_of_mem _ hy))]
+
+theorem bytes_inj {xs ys : List Nat} (hx : ∀ x ∈ xs, x < 256) (hy : ∀ y ∈ ys, y < 256)
+    (h : Spec.bytes xs = Spec.bytes ys) : xs = ys := by
+  rw [← unbytes xs hx, ← unbytes ys hy, h]
+
+theorem u32_lt (n : Nat) : ∀ x ∈ NkctV3.u32ToBeBytes n, x < 256 := by
+  intro x hx
+  simp only [NkctV3.u32ToBeBytes, List.mem_cons, List.not_mem_nil, or_false] at hx
+  rcases hx with rfl | rfl | rfl | rfl <;> exact Nat.mod_lt _ (by decide)
+
+theorem all_app {a b : List Nat} (ha : ∀ x ∈ a, x < 256) (hb : ∀ x ∈ b, x < 256) :
+    ∀ x ∈ a ++ b, x < 256 := by
+  intro x hx
+  rcases List.mem_append.mp hx with h | h
+  · exact ha x h
+  · exact hb x h
+
+theorem vcs_iff (n : Nat) :
+    NkctV3.validateChunkSize n = true ↔ (0 < n ∧ n ≤ 64 * 1024 * 1024) := by
+  unfold NkctV3.validateChunkSize NkctV3.V3_MAX_CHUNK_SIZE
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+theorem chunk_model (q : Query) (hValid : ValidEntryArgsV2 Captured.body_4 q) :
+    match q.args with
+    | [.scalar n] =>
+      SatisfiesPostV2 (entryProgForBody Captured.program 4) q
+        (fun o => o = .returned ⟨.bool (NkctV3.validateChunkSize n.bits.toNat), q.callerMem⟩)
+    | _ => False := by
+  have k := (Chunk.main q hValid).2
+  rcases q with ⟨args, cm⟩
+  dsimp only at k ⊢
+  split
+  · rename_i n
+    obtain ⟨r, hr, hS, _⟩ := k
+    have hEq : r = NkctV3.validateChunkSize n.bits.toNat :=
+      Bool.eq_iff_iff.mpr (hr.trans (vcs_iff _).symm)
+    subst hEq
+    exact hS
+  · rename_i hne
+    split at k
+    · exact absurd rfl (hne _)
+    · exact k.elim
+
+theorem nonce_unique (q1 q2 : Query) (h1 : ValidEntryArgsV2 Captured.body_0 q1)
+    (h2 : ValidEntryArgsV2 Captured.body_0 q2) :
+    match q1.args, q2.args with
+    | [.ptr pv1, .scalar c1], [.ptr pv2, .scalar c2] =>
+      ∀ a1 a2 ps1 ps2 v m1 m2, pv1.allocId = some a1 → pv2.allocId = some a2 →
+        loadIndirectV2 (entryMemoryWithCaller q1.callerMem) T8 ⟨a1, pv1.offsetBytes.toNat⟩ =
+          .ok (some (.array ps1)) →
+        loadIndirectV2 (entryMemoryWithCaller q2.callerMem) T8 ⟨a2, pv2.offsetBytes.toNat⟩ =
+          .ok (some (.array ps2)) →
+        BehaviorV2 (entryProgForBody Captured.program 0) q1 (.returned ⟨v, m1⟩) →
+        BehaviorV2 (entryProgForBody Captured.program 0) q2 (.returned ⟨v, m2⟩) →
+        ps1 = ps2 ∧ c1.bits = c2.bits
+    | _, _ => True := by
+  have k1 := (Nonce.main q1 h1).2.2
+  have k2 := (Nonce.main q2 h2).2.2
+  rcases q1 with ⟨args1, cm1⟩
+  rcases q2 with ⟨args2, cm2⟩
+  dsimp only at k1 k2 ⊢
+  split
+  · rename_i pv1 c1 pv2 c2
+    obtain ⟨aid1, xs1, hA1, hl1, hb1, hc1, hL1, hS1⟩ := k1
+    obtain ⟨aid2, xs2, hA2, hl2, hb2, hc2, hL2, hS2⟩ := k2
+    intro a1 a2 ps1 ps2 v m1 m2 hA1' hA2' hL1' hL2' hB1 hB2
+    rw [hA1] at hA1'; cases hA1'
+    rw [hA2] at hA2'; cases hA2'
+    rw [hL1] at hL1'; rw [hL2] at hL2'
+    simp only [Except.ok.injEq, Option.some.injEq, Val.array.injEq] at hL1' hL2'
+    have e1 := hS1.2 _ hB1
+    have e2 := hS2.2 _ hB2
+    injection e1 with e1; injection e1 with ev1 _
+    injection e2 with e2; injection e2 with ev2 _
+    have hv := ev1.symm.trans ev2
+    injection hv with hv
+    have hv := bytes_inj (all_app hb1 (u32_lt _)) (all_app hb2 (u32_lt _)) hv
+    obtain ⟨hs, hbe⟩ := List.append_inj hv (hl1.trans hl2.symm)
+    subst hs
+    exact ⟨hL1'.symm.trans hL2', BitVec.eq_of_toNat_eq (NkctV3.u32ToBeBytes_injective hc1 hc2 hbe)⟩
+  · trivial
+
+theorem aad_unique (q1 q2 : Query) (h1 : ValidEntryArgsV2 Captured.body_1 q1)
+    (h2 : ValidEntryArgsV2 Captured.body_1 q2) :
+    match q1.args, q2.args with
+    | [.ptr pv1, .scalar c1, .scalar f1], [.ptr pv2, .scalar c2, .scalar f2] =>
+      ∀ a1 a2 ps1 ps2 v m1 m2, pv1.allocId = some a1 → pv2.allocId = some a2 →
+        loadIndirectV2 (entryMemoryWithCaller q1.callerMem) T16 ⟨a1, pv1.offsetBytes.toNat⟩ =
+          .ok (some (.array ps1)) →
+        loadIndirectV2 (entryMemoryWithCaller q2.callerMem) T16 ⟨a2, pv2.offsetBytes.toNat⟩ =
+          .ok (some (.array ps2)) →
+        BehaviorV2 (entryProgForBody Captured.program 1) q1 (.returned ⟨v, m1⟩) →
+        BehaviorV2 (entryProgForBody Captured.program 1) q2 (.returned ⟨v, m2⟩) →
+        ps1 = ps2 ∧ c1.bits = c2.bits ∧ f1.bits = f2.bits
+    | _, _ => True := by
+  have k1 := (Aad.main q1 h1).2.2
+  have k2 := (Aad.main q2 h2).2.2
+  rcases q1 with ⟨args1, cm1⟩
+  rcases q2 with ⟨args2, cm2⟩
+  dsimp only at k1 k2 ⊢
+  split
+  · rename_i pv1 c1 f1 pv2 c2 f2
+    obtain ⟨aid1, xs1, hA1, hl1, hb1, hc1, hf1, hL1, hS1⟩ := k1
+    obtain ⟨aid2, xs2, hA2, hl2, hb2, hc2, hf2, hL2, hS2⟩ := k2
+    intro a1 a2 ps1 ps2 v m1 m2 hA1' hA2' hL1' hL2' hB1 hB2
+    rw [hA1] at hA1'; cases hA1'
+    rw [hA2] at hA2'; cases hA2'
+    rw [hL1] at hL1'; rw [hL2] at hL2'
+    simp only [Except.ok.injEq, Option.some.injEq, Val.array.injEq] at hL1' hL2'
+    have e1 := hS1.2 _ hB1
+    have e2 := hS2.2 _ hB2
+    injection e1 with e1; injection e1 with ev1 _
+    injection e2 with e2; injection e2 with ev2 _
+    have hv := ev1.symm.trans ev2
+    injection hv with hv
+    have hv := bytes_inj (all_app (all_app hb1 (u32_lt _)) (by
+      intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx; rw [hx]; exact hf1)) (all_app (all_app hb2 (u32_lt _)) (by
+      intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx; rw [hx]; exact hf2)) hv
+    obtain ⟨hs, hc, hf⟩ := NkctV3.buildAad_injective hl1 hl2 hc1 hc2 hv
+    subst hs
+    exact ⟨hL1'.symm.trans hL2', BitVec.eq_of_toNat_eq hc, BitVec.eq_of_toNat_eq hf⟩
+  · trivial
+
+end Bridge
+
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro defId body hFound
@@ -1616,9 +1815,11 @@ public theorem verify : Expected.claim := by
       subst hEq
       exact ⟨hFound, rfl, fun q hValid _ => (U32FromLe.main q hValid).1⟩
     | _ + 7, hFound => cases hFound
-  · exact ⟨fun q hValid => (Nonce.main q hValid).2, fun q hValid => (Aad.main q hValid).2,
+  · exact ⟨fun q hValid => (Nonce.main q hValid).2.1, fun q hValid => (Aad.main q hValid).2.1,
       fun q hValid => (Encode.main q hValid).2, fun q hValid => (PrefixOk.main q hValid).2,
       fun q hValid => (Chunk.main q hValid).2, fun q hValid => (FieldFits.main q hValid).2,
-      fun q hValid => (U32FromLe.main q hValid).2⟩
+      fun q hValid => (U32FromLe.main q hValid).2,
+      fun q hValid => (Nonce.main q hValid).2.2, fun q hValid => (Aad.main q hValid).2.2,
+      Bridge.chunk_model, Bridge.nonce_unique, Bridge.aad_unique⟩
 
 end Proof
