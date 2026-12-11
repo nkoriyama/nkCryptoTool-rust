@@ -110,7 +110,7 @@ jobs:
           shared-key: release-guard
 
       - name: Install build deps
-        run: bash scripts/ci_apt.sh pkg-config libssl-dev
+        run: bash scripts/ci_apt.sh pkg-config
 
       # A tag that disagrees with Cargo.toml would publish the wrong version to
       # crates.io under the right-looking release page, and crates.io will not
@@ -581,7 +581,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install build deps
-        run: bash scripts/ci_apt.sh pkg-config libssl-dev
+        run: bash scripts/ci_apt.sh pkg-config
 
       - name: cargo publish
         env:
