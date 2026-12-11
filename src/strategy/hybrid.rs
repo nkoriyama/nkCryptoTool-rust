@@ -319,58 +319,14 @@ impl CryptoStrategy for HybridStrategy {
         v3::check_header_prefix(data, self.get_strategy_type() as u8)?;
 
         let mut pos = v3::V3_HEADER_PREFIX_LEN;
-        if data.len() < pos + 4 {
-            return Err(CryptoError::FileRead(
-                "Header too short for ECC length".to_string(),
-            ));
-        }
-        let ecc_len = u32::from_le_bytes(
-            data[pos..pos + 4]
-                .try_into()
-                .map_err(|_| CryptoError::FileRead("Invalid length".to_string()))?,
-        ) as usize;
-        pos += 4;
+        let ecc_h = v3::read_field(data, &mut pos, "ECC sub-header")?;
+        self.ecc.deserialize_header(ecc_h)?;
 
-        if data.len() < pos + ecc_len {
-            return Err(CryptoError::FileRead(
-                "Header too short for ECC data".to_string(),
-            ));
-        }
-        self.ecc.deserialize_header(&data[pos..pos + ecc_len])?;
-        pos += ecc_len;
-
-        if data.len() < pos + 4 {
-            return Err(CryptoError::FileRead(
-                "Header too short for PQC length".to_string(),
-            ));
-        }
-        let pqc_len = u32::from_le_bytes(
-            data[pos..pos + 4]
-                .try_into()
-                .map_err(|_| CryptoError::FileRead("Invalid length".to_string()))?,
-        ) as usize;
-        pos += 4;
-
-        if data.len() < pos + pqc_len {
-            return Err(CryptoError::FileRead(
-                "Header too short for PQC data".to_string(),
-            ));
-        }
-        self.pqc.deserialize_header(&data[pos..pos + pqc_len])?;
-        pos += pqc_len;
+        let pqc_h = v3::read_field(data, &mut pos, "PQC sub-header")?;
+        self.pqc.deserialize_header(pqc_h)?;
 
         // v3 trailer: chunk_size (u32).
-        if data.len() < pos + 4 {
-            return Err(CryptoError::FileRead(
-                "v3 hybrid header missing chunk_size".to_string(),
-            ));
-        }
-        self.chunk_size = u32::from_le_bytes(
-            data[pos..pos + 4]
-                .try_into()
-                .map_err(|_| CryptoError::FileRead("Invalid chunk_size".to_string()))?,
-        );
-        pos += 4;
+        self.chunk_size = v3::read_u32_le(data, &mut pos, "chunk_size")?;
         // Bound before anything sizes a buffer from it: this field is
         // attacker-controlled and is read before any AEAD tag is verified.
         v3::validate_chunk_size(self.chunk_size)?;
@@ -540,7 +496,7 @@ mod tests {
         let res = strategy.deserialize_header(data);
         assert!(res.is_err());
         if let Err(e) = res {
-            assert!(e.to_string().contains("Header too short"));
+            assert!(e.to_string().contains("truncated ECC sub-header length"));
         }
 
         // 11 bytes v3 header (enough for magic/version, but not enough for

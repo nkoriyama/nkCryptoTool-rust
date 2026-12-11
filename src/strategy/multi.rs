@@ -203,20 +203,13 @@ fn put_lp(h: &mut Vec<u8>, v: &[u8]) {
 }
 
 fn read_lp<'a>(data: &'a [u8], pos: &mut usize, max: usize, what: &str) -> Result<&'a [u8]> {
-    let len_bytes = data
-        .get(*pos..*pos + 4)
-        .ok_or_else(|| CryptoError::FileRead(format!("multi header: truncated {what} length")))?;
-    let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-    if len > max {
+    let v = v3::read_field(data, pos, what)?;
+    if v.len() > max {
         return Err(CryptoError::FileRead(format!(
-            "multi header: {what} is {len} bytes, over the {max}-byte bound"
+            "multi header: {what} is {} bytes, over the {max}-byte bound",
+            v.len()
         )));
     }
-    *pos += 4;
-    let v = data
-        .get(*pos..*pos + len)
-        .ok_or_else(|| CryptoError::FileRead(format!("multi header: truncated {what}")))?;
-    *pos += len;
     Ok(v)
 }
 
@@ -441,11 +434,7 @@ impl CryptoStrategy for MultiStrategy {
         }
         self.hqc_ciphertext = ct.to_vec();
 
-        let cs = data
-            .get(pos..pos + 4)
-            .ok_or_else(|| CryptoError::FileRead("multi header: missing chunk_size".into()))?;
-        self.chunk_size = u32::from_le_bytes(cs.try_into().unwrap());
-        pos += 4;
+        self.chunk_size = v3::read_u32_le(data, &mut pos, "chunk_size")?;
         // Attacker-controlled and read before any tag is checked.
         v3::validate_chunk_size(self.chunk_size)?;
 
@@ -650,7 +639,7 @@ mod tests {
         let k = keys("ML-KEM-768");
         let file = encrypt(&k, b"x");
         let n = MultiStrategy::new().deserialize_header(&file).unwrap();
-        for cut in (0..n).step_by(13) {
+        for cut in 0..n {
             assert!(MultiStrategy::new().deserialize_header(&file[..cut]).is_err());
         }
     }

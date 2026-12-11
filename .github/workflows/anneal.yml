@@ -2,7 +2,8 @@ name: Anneal (formal verification of the v3 fixed-size layout)
 
 # Proves, over the MIR rustc emits for src/strategy/v3_layout.rs, that its
 # functions (the v3 nonce and AAD, the header prefix encoder and check, the
-# chunk size bound) never panic and return exactly what their specs say. See
+# chunk size bound, the header field bounds check and length decoding) never
+# panic and return exactly what their specs say. See
 # verify/anneal/README.md.
 #
 # The Anneal toolchain is a 3.6 GB download (Lean plus a pinned rustc), so this
@@ -62,7 +63,7 @@ jobs:
 
     - name: Verify
       working-directory: verify/anneal
-      # The audit exports every replayed declaration; with five bodies that is
+      # The audit exports every replayed declaration; with seven bodies that is
       # just over the 64 MiB default cap.
       run: cargo anneal verify --request request.json --max-inspector-output-bytes 268435456 --receipt-out "$RUNNER_TEMP/anneal-receipt.json"
 

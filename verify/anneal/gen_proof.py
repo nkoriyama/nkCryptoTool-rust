@@ -242,6 +242,113 @@ theorem beq_bv (b c : BitVec 128) : Nat.beq b.toNat c.toNat = true ↔ b = c := 
 """
 
 
+# Integer facts for field_fits (casts and an i128 add that cannot overflow)
+# and u32_from_le (the semantics' little-endian decode is the arithmetic sum).
+WIDTH = r"""
+theorem bw_le (w : IntWidth) : 2 ^ w.bitWidth ≤ 2 ^ 128 := by
+  cases w <;> decide
+
+theorem tb_toNat (w : IntWidth) (b : BitVec 128) :
+    (truncateBits w b).toNat = b.toNat % 2 ^ w.bitWidth := by
+  have hp : 0 < 2 ^ w.bitWidth := Nat.two_pow_pos _
+  have hlt := Nat.mod_lt b.toNat hp
+  have hb := bw_le w
+  have hw1 : w.bitWidth - 1 - 0 + 1 = w.bitWidth := by cases w <;> decide
+  show (BitVec.ofNat 128 (BitVec.ofNat (w.bitWidth - 1 - 0 + 1) (Nat.shiftRight b.toNat 0)).toNat).toNat = _
+  rw [hw1, BitVec.toNat_ofNat, BitVec.toNat_ofNat]
+  show Nat.shiftRight b.toNat 0 % _ % _ = _
+  rw [show Nat.shiftRight b.toNat 0 = b.toNat from rfl]
+  exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hlt hb)
+
+theorem tb_lt (w : IntWidth) (b : BitVec 128) (h : truncateBits w b = b) : b.toNat < 2 ^ w.bitWidth := by
+  have := tb_toNat w b
+  rw [h] at this
+  rw [this]; exact Nat.mod_lt _ (Nat.two_pow_pos _)
+
+theorem tb_of_lt (w : IntWidth) (b : BitVec 128) (h : b.toNat < 2 ^ w.bitWidth) : truncateBits w b = b := by
+  apply BitVec.eq_of_toNat_eq
+  rw [tb_toNat, Nat.mod_eq_of_lt h]
+
+theorem ofNat_toNat (b : BitVec 128) : BitVec.ofNat 128 b.toNat = b := by
+  apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt b.isLt]
+
+theorem tb128 (b : BitVec 128) : truncateBits .i128 b = b := tb_of_lt .i128 b b.isLt
+
+theorem cast128 (w : IntWidth) (b : BitVec 128) (hb : truncateBits w b = b) :
+    valIntCast? (.int .i128 false) (.scalar ⟨w, false, b⟩) = some (.scalar ⟨.i128, false, b⟩) := by
+  unfold valIntCast? evalIntToIntCast
+  show (match (match intLikeBits (.scalar ⟨w, false, b⟩) with
+    | none => Except.error FaultKind.unsupported
+    | some bits => (Except.ok (Val.scalar ⟨.i128, false, truncateBits .i128 (BitVec.ofNat 128 bits)⟩) : Except FaultKind Val)) with
+    | .ok res => some res | .error _ => none) = _
+  show (match (Except.ok (Val.scalar ⟨.i128, false, truncateBits .i128 (BitVec.ofNat 128 (truncateBits w b).toNat)⟩) : Except FaultKind Val) with
+    | .ok res => some res | .error _ => none) = _
+  rw [hb, ofNat_toNat, tb128]
+
+theorem bvo (n : Nat) (h : n < 2 ^ 128) : bvOfInt 128 (Int.ofNat n) = BitVec.ofNat 128 n := by
+  show BitVec.ofNat 128 (Int.ofNat (Nat.mod n (Int.natAbs (Int.ofNat (Nat.pow 2 128))))).toNat = _
+  show BitVec.ofNat 128 (Int.toNat (Int.ofNat (Nat.mod n (Nat.pow 2 128)))) = _
+  show BitVec.ofNat 128 (n % 2 ^ 128) = _
+  rw [Nat.mod_eq_of_lt h]
+
+theorem arith_add (a b : Nat) (h : a + b < 2 ^ 128) :
+    evalArithOp .add .i128 false (Int.ofNat a) (Int.ofNat b) =
+      .ok (.scalar ⟨.i128, false, BitVec.ofNat 128 (a + b)⟩) := by
+  unfold evalArithOp truncateScalar
+  have hs : Int.ofNat a + Int.ofNat b = Int.ofNat (a + b) := rfl
+  have hu : BinOp.add.isUnchecked = false := rfl
+  have ho : BinOp.add.isOverflowing = false := rfl
+  simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, hs, bvo _ h, tb128, hu, ho, Bool.and_false]
+
+theorem add128 (x y : BitVec 128) (h : x.toNat + y.toNat < 2 ^ 128) :
+    valBinOp? .add (.scalar ⟨.i128, false, x⟩) (.scalar ⟨.i128, false, y⟩) =
+      some (.scalar ⟨.i128, false, BitVec.ofNat 128 (x.toNat + y.toNat)⟩) := by
+  simp only [valBinOp?, evalBinOp, dec_u .i128 x (tb128 x), dec_u .i128 y (tb128 y), BinOp.isShift,
+    Bool.false_eq_true, ↓reduceIte, wbeq, Bool.true_and, beq_self_eq_true, Bool.not_true, arith_add _ _ h]
+
+theorem u8_lt (b : BitVec 128) (hb : truncateBits .i8 b = b) : b.toNat < 256 := tb_lt .i8 b hb
+
+theorem u8_conv (b : BitVec 128) (hb : truncateBits .i8 b = b) : (UInt8.ofNat b.toNat).toNat = b.toNat := by
+  rw [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (u8_lt b hb)]
+
+theorem wf8 (b : BitVec 128) (hb : truncateBits .i8 b = b) : ScalarVal.wf ⟨.i8, false, b⟩ = true := by
+  show (truncateBits .i8 b == b) = true
+  rw [hb]; exact beq_self_eq_true _
+
+theorem fromLe (b0 b1 b2 b3 : BitVec 128)
+    (h0 : truncateBits .i8 b0 = b0) (h1 : truncateBits .i8 b1 = b1)
+    (h2 : truncateBits .i8 b2 = b2) (h3 : truncateBits .i8 b3 = b3) :
+    valIntFromBytes? .little .i32 false
+      (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩]) =
+      some (.scalar ⟨.i32, false,
+        BitVec.ofNat 128 (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩) := by
+  have l0 := u8_lt b0 h0
+  have l1 := u8_lt b1 h1
+  have l2 := u8_lt b2 h2
+  have l3 := u8_lt b3 h3
+  have hN : b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0))) =
+      b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat := by omega
+  have hlt : (BitVec.ofNat 128 (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)).toNat <
+      2 ^ IntWidth.bitWidth .i32 := by
+    rw [BitVec.toNat_ofNat]
+    show _ % 2 ^ 128 < 2 ^ 32
+    rw [Nat.mod_eq_of_lt (by omega)]
+    omega
+  unfold valIntFromBytes?
+  simp only [byteArrayVals?, wbeq, wf8 b0 h0, wf8 b1 h1, wf8 b2 h2, wf8 b3 h3, Bool.not_false, Bool.and_self,
+    ↓reduceIte]
+  have hl : Nat.beq [Val.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩,
+      .scalar ⟨.i8, false, b3⟩].length IntWidth.i32.byteSize = true := rfl
+  have hd : decodeUInt .little [UInt8.ofNat b0.toNat, UInt8.ofNat b1.toNat, UInt8.ofNat b2.toNat,
+      UInt8.ofNat b3.toNat] = b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat := by
+    show (UInt8.ofNat b0.toNat).toNat + 256 * ((UInt8.ofNat b1.toNat).toNat + 256 * ((UInt8.ofNat b2.toNat).toNat
+      + 256 * ((UInt8.ofNat b3.toNat).toNat + 256 * 0))) = _
+    rw [u8_conv b0 h0, u8_conv b1 h1, u8_conv b2 h2, u8_conv b3 h3, hN]
+  simp only [hl, ↓reduceIte]
+  rw [hd, tb_of_lt .i32 _ hlt]
+"""
+
+
 def scalars(n, var="b"):
     return "[" + ", ".join(f".scalar ⟨.i8, false, {var}{i}⟩" for i in range(n)) + "]"
 
@@ -838,6 +945,235 @@ end PrefixOk
 """
 
 
+FIELD = r"""
+namespace FieldFits
+@@HEAD@@
+/-- The value `field_fits` returns: `pos + 4 + len <= data_len`, with each
+sum as the semantics computes it in `u128`. -/
+noncomputable abbrev R (a l d : BitVec 128) : Bool :=
+  Nat.ble (BitVec.ofNat 128 ((BitVec.ofNat 128 (a.toNat + (BitVec.ofNat 128 4).toNat)).toNat + l.toNat)).toNat d.toNat
+
+theorem holds (a l d : BitVec 128) (cm : CallerMemory)
+    (ha : truncateBits .isize a = a) (hl : truncateBits .i32 l = l) (hd : truncateBits .isize d = d)
+    (hCM : validCallerMemory cm = true) :
+    SymTreeHoldsV2 P ⟨[.scalar ⟨.isize, false, a⟩, .scalar ⟨.i32, false, l⟩, .scalar ⟨.isize, false, d⟩], cm⟩
+      (fun o => o = .returned ⟨.bool (R a l d), cm⟩)
+      (fun _ _ _ => False) (fun _ _ _ _ _ _ => False) tree := by
+  have la : a.toNat < 2 ^ 64 := tb_lt .isize a ha
+  have ll : l.toNat < 2 ^ 32 := tb_lt .i32 l hl
+  have h4 : (BitVec.ofNat 128 4).toNat = 4 := by decide
+  have ca : (SymValV2.intCast (.int .i128 false) (SymValV2.arg 0)).evalFrom
+      [.scalar ⟨.isize, false, a⟩, .scalar ⟨.i32, false, l⟩, .scalar ⟨.isize, false, d⟩]
+      (entryMemoryWithCaller cm) = some (.scalar ⟨.i128, false, a⟩) := by
+    rw [SymValV2.evalFrom_intCast]; exact cast128 .isize a ha
+  have cl : (SymValV2.intCast (.int .i128 false) (SymValV2.arg 1)).evalFrom
+      [.scalar ⟨.isize, false, a⟩, .scalar ⟨.i32, false, l⟩, .scalar ⟨.isize, false, d⟩]
+      (entryMemoryWithCaller cm) = some (.scalar ⟨.i128, false, l⟩) := by
+    rw [SymValV2.evalFrom_intCast]; exact cast128 .i32 l hl
+  have cd : (SymValV2.intCast (.int .i128 false) (SymValV2.arg 2)).evalFrom
+      [.scalar ⟨.isize, false, a⟩, .scalar ⟨.i32, false, l⟩, .scalar ⟨.isize, false, d⟩]
+      (entryMemoryWithCaller cm) = some (.scalar ⟨.i128, false, d⟩) := by
+    rw [SymValV2.evalFrom_intCast]; exact cast128 .isize d hd
+  have e0 : (SymValV2.arg 0).evalFrom
+      [.scalar ⟨.isize, false, a⟩, .scalar ⟨.i32, false, l⟩, .scalar ⟨.isize, false, d⟩]
+      (entryMemoryWithCaller cm) = some (.scalar ⟨.isize, false, a⟩) := rfl
+  have e1 : (SymValV2.arg 1).evalFrom
+      [.scalar ⟨.isize, false, a⟩, .scalar ⟨.i32, false, l⟩, .scalar ⟨.isize, false, d⟩]
+      (entryMemoryWithCaller cm) = some (.scalar ⟨.i32, false, l⟩) := rfl
+  have e2 : (SymValV2.arg 2).evalFrom
+      [.scalar ⟨.isize, false, a⟩, .scalar ⟨.i32, false, l⟩, .scalar ⟨.isize, false, d⟩]
+      (entryMemoryWithCaller cm) = some (.scalar ⟨.isize, false, d⟩) := rfl
+  have s1 := ev_bin _ _ .add _ _ _ _ ca (ev_conc _ _ (.scalar ⟨.i128, false, BitVec.ofNat 128 4⟩))
+  rw [add128 a _ (by rw [h4]; omega)] at s1
+  have s2 := ev_bin _ _ .add _ _ _ _ s1 cl
+  rw [add128 _ l (by rw [BitVec.toNat_ofNat, h4, Nat.mod_eq_of_lt (by omega)]; omega)] at s2
+  have s3 := ev_bin _ _ .le _ _ _ _ s2 cd
+  rw [cmp_le .i128 _ d (tb128 _) (tb128 d)] at s3
+  show SymTreeHoldsV2 P _ _ _ _ (.ret _ _ _ .entry)
+  refine SymTreeHoldsV2.ret_entry ?_ hCM ?_ ?_ ?_ rfl
+  · repeat' (first | exact True.intro | apply And.intro)
+    all_goals simp only [symObligationHoldsV2From, Nat.zero_add, Nat.sub_self, Nat.add_sub_cancel, tb128,
+      e0, e1, e2, ca, cl, cd, s1, s2, s3, Option.some.injEq, exists_eq_left',
+      checkScalar .isize a ha, checkScalar .i32 l hl, checkScalar .isize d hd]
+    all_goals first
+      | exact checkScalar .i128 _ (tb128 _)
+      | exact (rfl : checkValV2 (.bool _) .bool = true)
+  · simp only [Nat.zero_add, Nat.sub_self, Nat.add_sub_cancel, hmem, tb128]
+    exact s3
+  · rfl
+  · rfl
+
+theorem iff (a l d : BitVec 128) (la : a.toNat < 2 ^ 64) (ll : l.toNat < 2 ^ 32) :
+    R a l d = true ↔ a.toNat + 4 + l.toNat ≤ d.toNat := by
+  have h4 : (BitVec.ofNat 128 4).toNat = 4 := by decide
+  simp only [R, Nat.ble_eq, BitVec.toNat_ofNat, h4]
+  rw [Nat.mod_eq_of_lt (by omega : a.toNat + 4 < 2 ^ 128),
+    Nat.mod_eq_of_lt (by omega : a.toNat + 4 + l.toNat < 2 ^ 128)]
+
+theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_5 q) :
+    WellFormedV2 P q ∧
+    match q.args with
+    | [.scalar pos, .scalar len, .scalar dataLen] =>
+      ∃ r, (r = true ↔ pos.bits.toNat + 4 + len.bits.toNat ≤ dataLen.bits.toNat) ∧
+        SatisfiesPostV2 P q (fun o => o = .returned ⟨.bool r, q.callerMem⟩) ∧
+          BehaviorV2 P q (.returned ⟨.bool r, q.callerMem⟩)
+    | _ => False := by
+  have hCM := hValid.1
+  have hArgs := hValid.2.1
+  cases q with
+  | mk args cm =>
+    dsimp only at hCM hArgs
+    change checkArgsMatchV2 args [.int .isize false, .int .i32 false, .int .isize false] = true at hArgs
+    match args, hArgs with
+    | [a0, a1, a2], hArgs =>
+      change (checkValV2 a0 _ && (checkValV2 a1 _ && (checkValV2 a2 _ && true))) = true at hArgs
+      simp only [Bool.and_true, Bool.and_eq_true] at hArgs
+      obtain ⟨c0, c1, c2⟩ := hArgs
+      obtain ⟨a, rfl, ha⟩ := scalar_inv .isize a0 c0
+      obtain ⟨l, rfl, hl⟩ := scalar_inv .i32 a1 c1
+      obtain ⟨d, rfl, hd⟩ := scalar_inv .isize a2 c2
+      have hH := holds a l d cm ha hl hd hCM
+      have hR := symExecV2_exact_of_tree (p := Captured.program) (defId := 5) (body := Captured.body_5)
+        (q := ⟨_, cm⟩) (cuts := SymCutConfigV2.empty) (fuel := 400)
+        (onCutBlock := fun _ _ _ => False) (onCutCall := fun _ _ _ _ _ _ => False)
+        rfl rfl hValid rfl
+        (fun k hk => match k, hk with
+          | 0, _ => ⟨_, rfl⟩
+          | 1, _ => ⟨_, rfl⟩
+          | 2, _ => ⟨_, rfl⟩
+          | k + 3, hk => absurd hk (by show ¬ (k + 3 < 3); omega))
+        tree_eq (fun _ _ _ h => h.elim) (fun _ _ _ _ _ _ h => h.elim) hH
+      exact ⟨hR.1, _, iff a l d (tb_lt .isize a ha) (tb_lt .i32 l hl), hR.2.2, hR.2.1⟩
+    | [], h => exact absurd h (by decide)
+    | [a0], h =>
+      change (checkValV2 a0 _ && false) = true at h
+      rw [Bool.and_false] at h; exact nomatch h
+    | [a0, a1], h =>
+      change (checkValV2 a0 _ && (checkValV2 a1 _ && false)) = true at h
+      rw [Bool.and_false, Bool.and_false] at h; exact nomatch h
+    | a0 :: a1 :: a2 :: a3 :: rest, h =>
+      change (checkValV2 a0 _ && (checkValV2 a1 _ && (checkValV2 a2 _ && false))) = true at h
+      rw [Bool.and_false, Bool.and_false, Bool.and_false] at h; exact nomatch h
+
+end FieldFits
+"""
+
+
+def field_fits():
+    return FIELD.replace("@@HEAD@@", tree_head(5))
+
+
+U32LE = r"""
+namespace U32FromLe
+@@HEAD@@
+theorem holds (p : PtrVal) (b0 b1 b2 b3 : BitVec 128) (cm : CallerMemory)
+    (hb0 : truncateBits .i8 b0 = b0) (hb1 : truncateBits .i8 b1 = b1)
+    (hb2 : truncateBits .i8 b2 = b2) (hb3 : truncateBits .i8 b3 = b3)
+    (hCM : validCallerMemory cm = true)
+    (hread : readMemPtrV2 (entryMemoryWithCaller cm) T4 p = .ok (.array
+      [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩])) :
+    SymTreeHoldsV2 P ⟨[.ptr p], cm⟩
+      (fun o => o = .returned ⟨.scalar ⟨.i32, false, BitVec.ofNat 128
+        (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩, cm⟩)
+      (fun _ _ _ => False) (fun _ _ _ _ _ _ => False) tree := by
+  have hload : (SymValV2.load .entry (SymValV2.arg 0) T4).evalFrom [.ptr p] (entryMemoryWithCaller cm) =
+      some (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩,
+        .scalar ⟨.i8, false, b3⟩]) := by
+    show (match readMemPtrV2 (entryMemoryWithCaller cm) T4 p with
+      | .ok v => some v | .error _ => none) = _
+    rw [hread]
+  have hv : (SymValV2.intFromBytes .little .i32 false (SymValV2.load .entry (SymValV2.arg 0) T4)).evalFrom
+      [.ptr p] (entryMemoryWithCaller cm) = some (.scalar ⟨.i32, false, BitVec.ofNat 128
+        (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩) := by
+    rw [SymValV2.evalFrom_intFromBytes, hload]; exact fromLe b0 b1 b2 b3 hb0 hb1 hb2 hb3
+  have hlt : (BitVec.ofNat 128 (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)).toNat <
+      2 ^ IntWidth.bitWidth .i32 := by
+    have := u8_lt b0 hb0; have := u8_lt b1 hb1; have := u8_lt b2 hb2; have := u8_lt b3 hb3
+    rw [BitVec.toNat_ofNat]
+    show _ % 2 ^ 128 < 2 ^ 32
+    rw [Nat.mod_eq_of_lt (by omega)]
+    omega
+  have hTc : checkValV2 (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩, .scalar ⟨.i8, false, b2⟩,
+      .scalar ⟨.i8, false, b3⟩]) T4 = true := by
+    show (Nat.beq 4 4 && checkValUniformV2 _ _) = true
+    simp only [checkValUniformV2, checkScalar .i8 b0 hb0, checkScalar .i8 b1 hb1, checkScalar .i8 b2 hb2,
+      checkScalar .i8 b3 hb3]
+    rfl
+  show SymTreeHoldsV2 P _ _ _ _ (.ret _ _ _ .entry)
+  refine SymTreeHoldsV2.ret_entry ?_ hCM ?_ ?_ ?_ rfl
+  · repeat' (first | exact True.intro | apply And.intro)
+    · exact ⟨_, _, _, rfl, rfl, hread⟩
+    all_goals simp only [symObligationHoldsV2From, Nat.zero_add, Nat.sub_self, hmem, hload, hv,
+      Option.some.injEq, exists_eq_left', hTc]
+    all_goals first | rfl | exact checkScalar .i32 _ (tb_of_lt .i32 _ hlt)
+  · simp only [Nat.zero_add, Nat.sub_self, hmem]
+    exact hv
+  · rfl
+  · rfl
+
+theorem main (q : Query) (hValid : ValidEntryArgsV2 Captured.body_6 q) :
+    WellFormedV2 P q ∧
+    match q.args with
+    | [.ptr pv] =>
+      ∃ aid b0 b1 b2 b3, pv.allocId = some aid ∧
+        loadIndirectV2 (entryMemoryWithCaller q.callerMem) T4 ⟨aid, pv.offsetBytes.toNat⟩ =
+          .ok (some (.array [.scalar ⟨.i8, false, b0⟩, .scalar ⟨.i8, false, b1⟩,
+            .scalar ⟨.i8, false, b2⟩, .scalar ⟨.i8, false, b3⟩])) ∧
+        SatisfiesPostV2 P q (fun o => o = .returned ⟨.scalar ⟨.i32, false, BitVec.ofNat 128
+          (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩, q.callerMem⟩) ∧
+          BehaviorV2 P q (.returned ⟨.scalar ⟨.i32, false, BitVec.ofNat 128
+            (b0.toNat + 256 * b1.toNat + 65536 * b2.toNat + 16777216 * b3.toNat)⟩, q.callerMem⟩)
+    | _ => False := by
+  have hCM := hValid.1
+  have hArgs := hValid.2.1
+  have hRefs := hValid.2.2.1
+  cases q with
+  | mk args cm =>
+    dsimp only at hCM hArgs hRefs
+    change checkArgsMatchV2 args [.ref .shared T4] = true at hArgs
+    change refsValidInMemList (entryMemoryWithCaller cm) [.ref .shared T4] args = true at hRefs
+    match args, hArgs, hRefs with
+    | [a0], hArgs, hRefs =>
+      change (checkValV2 a0 _ && true) = true at hArgs
+      rw [Bool.and_true] at hArgs
+      obtain ⟨p, rfl⟩ := ptr_inv_4 a0 hArgs
+      have hRV : refValidInMem (entryMemoryWithCaller cm) .shared T4 (.ptr p) = .ok () := by
+        change (refsValidInMem (entryMemoryWithCaller cm) (.ref .shared T4) (.ptr p) && true) = true at hRefs
+        rw [Bool.and_true] at hRefs
+        change (match refValidInMem (entryMemoryWithCaller cm) .shared T4 (.ptr p) with
+          | .ok () => true | .error _ => false) = true at hRefs
+        cases hr : refValidInMem (entryMemoryWithCaller cm) .shared T4 (.ptr p) with
+        | ok u => cases u; rfl
+        | error k => rw [hr] at hRefs; cases hRefs
+      obtain ⟨aid, bs, v, hA, hLoad, hRead, hDec⟩ := read_of_valid_4 _ p hRV
+      obtain ⟨p0, p1, p2, p3, rfl, u0, u1, u2, u3⟩ := dec_T4 _ bs v hDec
+      obtain ⟨b0, rfl, hb0⟩ := u0
+      obtain ⟨b1, rfl, hb1⟩ := u1
+      obtain ⟨b2, rfl, hb2⟩ := u2
+      obtain ⟨b3, rfl, hb3⟩ := u3
+      have hH := holds p b0 b1 b2 b3 cm hb0 hb1 hb2 hb3 hCM hRead
+      have hR := symExecV2_exact_of_tree (p := Captured.program) (defId := 6) (body := Captured.body_6)
+        (q := ⟨[.ptr p], cm⟩) (cuts := SymCutConfigV2.empty) (fuel := 400)
+        (onCutBlock := fun _ _ _ => False) (onCutCall := fun _ _ _ _ _ _ => False)
+        rfl rfl hValid rfl
+        (fun k hk => match k, hk with
+          | 0, _ => ⟨_, rfl⟩
+          | k + 1, hk => absurd hk (by show ¬ (k + 1 < 1); omega))
+        tree_eq (fun _ _ _ h => h.elim) (fun _ _ _ _ _ _ h => h.elim) hH
+      exact ⟨hR.1, aid, _, _, _, _, hA, hLoad, hR.2.2, hR.2.1⟩
+    | [], h, _ => exact absurd h (by decide)
+    | a0 :: a1 :: rest, h, _ =>
+      change (checkValV2 a0 _ && false) = true at h
+      rw [Bool.and_false] at h; exact nomatch h
+
+end U32FromLe
+"""
+
+
+def u32_from_le():
+    return U32LE.replace("@@HEAD@@", tree_head(6))
+
+
 HEADER = """-- Generated by gen_proof.py; edit the generator, not this file.
 module
 prelude
@@ -856,7 +1192,7 @@ import Anneal.MirSymExec.V2.Exec
 
 namespace Proof
 open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp Anneal.MirSymExec.V2
-open Spec (T7 T8 T16)
+open Spec (T4 T7 T8 T16)
 set_option maxRecDepth 100000
 
 """
@@ -886,16 +1222,26 @@ public theorem verify : Expected.claim := by
       have hEq : Captured.body_4 = body := Option.some.inj hFound
       subst hEq
       exact ⟨hFound, rfl, fun q hValid _ => (Chunk.main q hValid).1⟩
-    | _ + 5, hFound => cases hFound
+    | 5, hFound =>
+      have hEq : Captured.body_5 = body := Option.some.inj hFound
+      subst hEq
+      exact ⟨hFound, rfl, fun q hValid _ => (FieldFits.main q hValid).1⟩
+    | 6, hFound =>
+      have hEq : Captured.body_6 = body := Option.some.inj hFound
+      subst hEq
+      exact ⟨hFound, rfl, fun q hValid _ => (U32FromLe.main q hValid).1⟩
+    | _ + 7, hFound => cases hFound
   · exact ⟨fun q hValid => (Nonce.main q hValid).2, fun q hValid => (Aad.main q hValid).2,
       fun q hValid => (Encode.main q hValid).2, fun q hValid => (PrefixOk.main q hValid).2,
-      fun q hValid => (Chunk.main q hValid).2⟩
+      fun q hValid => (Chunk.main q hValid).2, fun q hValid => (FieldFits.main q hValid).2,
+      fun q hValid => (U32FromLe.main q hValid).2⟩
 
 end Proof
 """
 
 if __name__ == "__main__":
-    print(HEADER + COMMON + SCALAR + consts()
-          + dec_t(7) + dec_t(8) + dec_t(16) + read_of_valid(7) + read_of_valid(8) + read_of_valid(16)
+    print(HEADER + COMMON + SCALAR + WIDTH + consts()
+          + dec_t(4) + dec_t(7) + dec_t(8) + dec_t(16)
+          + read_of_valid(4) + read_of_valid(7) + read_of_valid(8) + read_of_valid(16)
           + body("Nonce", 0, 8, False) + body("Aad", 1, 16, True)
-          + encode() + prefix_ok() + chunk() + FOOTER, end="")
+          + encode() + prefix_ok() + chunk() + field_fits() + u32_from_le() + FOOTER, end="")

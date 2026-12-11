@@ -3,8 +3,9 @@
 [Anneal](https://github.com/google/anneal) proves properties of Rust code in
 Lean 4, over the MIR that rustc emits. This directory verifies
 `src/strategy/v3_layout.rs`, the fixed-size parts of the v3 format: the
-per-chunk nonce and AAD (SPEC §16.3), the 7-byte header prefix, and the
-chunk size bound:
+per-chunk nonce and AAD (SPEC §16.3), the 7-byte header prefix, the
+chunk size bound, and the two decisions every length-prefixed header field
+goes through:
 
 | Function | Proved for every valid call |
 |---|---|
@@ -13,6 +14,12 @@ chunk size bound:
 | `encode_prefix(u8) -> [u8; 7]` | never panics; returns `"NKCT" ‖ le16(3) ‖ strategy` |
 | `prefix_ok(&[u8; 7], u8) -> bool` | never panics; returns true **exactly when** the 7 bytes equal `encode_prefix(strategy)` |
 | `chunk_size_ok(u32) -> bool` | never panics; returns true exactly when `0 < n ≤ 64 MiB` |
+| `field_fits(usize, u32, usize) -> bool` | never panics; returns true exactly when `pos + 4 + len ≤ data_len`, over the naturals |
+| `u32_from_le(&[u8; 4]) -> u32` | never panics; returns `b0 + 256·b1 + 65536·b2 + 16777216·b3` |
+
+`field_fits` computes in `u128`, and the proof shows that the sum never
+overflows. Anneal models a 64-bit target, so the statement is proved for
+64-bit `usize`; the source does the same `u128` arithmetic on any width.
 
 The `prefix_ok` statement covers both directions: everything the encoder writes is
 accepted, and nothing else is. `Proof.lean` also derives the round trip
@@ -41,6 +48,13 @@ steps, and the choice of error message when `prefix_ok` says no, are not
 verified; unit tests cover them, including every header length short of the
 fixed part.
 
+Every length-prefixed field of every v3 header (and of the ecc / pqc
+signature headers) is read by `streaming_aead::read_field`, which decides with
+`field_fits` and decodes the length with `u32_from_le`. The slice it then
+takes is in bounds *because* of the `field_fits` result; that inference is
+not machine-checked, so unit tests cut a valid header of each strategy at
+every length.
+
 ## Running it
 
 ```sh
@@ -51,7 +65,7 @@ cargo anneal verify --request request.json --max-inspector-output-bytes 26843545
 ```
 
 The size flag is needed because the audit exports every replayed declaration,
-which for five bodies comes to just over the 64 MiB default.
+which for seven bodies comes to just over the 64 MiB default.
 
 Expect `[SCOPED] VERIFIED`, with axioms `[Quot.sound, propext]` and 0 `sorry`.
 The "required items UNVERIFIED" are the array-length constants in the
@@ -101,9 +115,11 @@ discharges each side condition from that run, using lemmas proved in the file:
   chunks, the counter step, and truncation detection. Those are modelled
   separately and are not linked to this proof.
 - The AEAD itself.
-- The variable-length rest of the header (length-prefixed strings and keys).
-  Its bounds checks take `&[u8]` and index ranges, which Anneal does not
-  support yet. That is where a malformed header is most likely to do harm.
+- The slicing in `read_field` / `read_u32_le` and the order in which each
+  strategy reads its fields. The bounds decision and the length decoding are
+  verified; the code that applies them takes `&[u8]` and range indexing,
+  which Anneal does not support yet. Tests cover it instead.
+- What a strategy does with a field's contents (key and name validation).
 - Anneal's trusted base: MIR capture, its MIR semantics (including the
   built-in meaning of `to_be_bytes` / `to_le_bytes`), and Lean's kernel. Anneal is alpha
   software, and its Profile v2 semantics, which this proof uses, is marked
