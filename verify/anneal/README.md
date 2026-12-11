@@ -17,6 +17,38 @@ goes through:
 | `field_fits(usize, u32, usize) -> bool` | never panics; returns true exactly when `pos + 4 + len ≤ data_len`, over the naturals |
 | `u32_from_le(&[u8; 4]) -> u32` | never panics; returns `b0 + 256·b1 + 65536·b2 + 16777216·b3` |
 
+## The bridge to the hand-written model
+
+`Model.lean` is the hand-written Lean model of v3 chunked AEAD (originally
+`scratch/nkct_v3_proof.lean`): the nonce and AAD layout, the encrypt and
+decrypt loops over an abstract AEAD, and theorems about them (distinct
+nonces within a file, truncation and reordering detection, the two-pass
+decrypt writing only authenticated data). Its definitions of
+`validateChunkSize`, `u32ToBeBytes`, `buildNonce` and `buildAad` are in
+`ModelCore.lean`, unchanged; Anneal's specification modules may hold only
+definitions, so the rest of the model, theorems included, sits in a proof
+module.
+
+`Spec.lean` additionally states, and the proof shows:
+
+| Statement | Meaning |
+|---|---|
+| `nonceModelPost` | `build_nonce` returns the model's `buildNonce xs counter`, where `xs` are the 8 prefix bytes, and `counter < 2^32` |
+| `aadModelPost` | `build_aad` returns the model's `buildAad xs counter flags` |
+| `chunkModelPost` | `chunk_size_ok(n)` returns the model's `validateChunkSize n` |
+| `nonceUnique` | two calls of `build_nonce` that return the same nonce were given the same prefix and counter |
+| `aadUnique` | two calls of `build_aad` that return the same AAD were given the same session id, counter and flags |
+
+So the model's theorems about those four functions hold for the Rust
+functions. The uniqueness statements are proved with the model's own
+`u32ToBeBytes_injective` and `buildAad_injective`. Changing the model's
+byte order, its chunk size bound or its AAD layout makes verification fail.
+
+The model's loops (`encLoop`, `decLoop`, `decryptFile`) are *not* linked to
+`processor.rs`: they say what a loop that calls these functions in that way
+guarantees, and that the real loop is such a loop is still a reading of the
+code, not a proof.
+
 `field_fits` computes in `u128`, and the proof shows that the sum never
 overflows. Anneal models a 64-bit target, so the statement is proved for
 64-bit `usize`; the source does the same `u128` arithmetic on any width.
@@ -31,7 +63,7 @@ is not part of the claim Anneal reports.
 reference points to readable memory holding an initialized array, which is
 what safe Rust guarantees. The proof also shows that the read through the
 reference succeeds. The statements are in `Spec.lean`. It uses only Anneal's
-trusted MIR semantics, and states the big-endian bytes arithmetically
+trusted MIR semantics and the model functions in `ModelCore.lean`, and states the big-endian bytes arithmetically
 (`n / 2^24 mod 256`, …) rather than through the semantics' own byte encoder.
 
 ## Why this file is linked to the shipped code
@@ -95,7 +127,8 @@ point: the spec is the reviewed statement of the layout.
 ## The proof
 
 `Proof.lean` is generated: edit `gen_proof.py`, then run
-`python3 gen_proof.py > Proof.lean`. `build_nonce` and `build_aad` share one
+`python3 gen_proof.py > Proof.lean`. `Model.lean` and `ModelCore.lean` are
+written by hand. `build_nonce` and `build_aad` share one
 template that differs in array length (8 or 16) and in the trailing flags
 byte; the other three bodies have templates of their own. Anneal's symbolic
 executor runs each body to a single return. The generated proof then
@@ -111,9 +144,10 @@ discharges each side condition from that run, using lemmas proved in the file:
 
 ## What this does not cover
 
-- What the callers do with the nonce and AAD: nonce uniqueness across
-  chunks, the counter step, and truncation detection. Those are modelled
-  separately and are not linked to this proof.
+- The loops in `processor.rs` that call these functions: the counter step,
+  and the order of chunks and the FINAL flag. `Model.lean` proves what such
+  loops guarantee, over its own `encLoop` / `decLoop`, which are not linked
+  to the code.
 - The AEAD itself.
 - The slicing in `read_field` / `read_u32_le` and the order in which each
   strategy reads its fields. The bounds decision and the length decoding are
