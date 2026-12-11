@@ -16,6 +16,16 @@ All notable changes to this project will be documented in this file.
   advisory によると最悪の場合は正しい署名が不正と判定される。配布バイナリは x86-64-v2/v3 に固定しているので対象外。
   `x25519-dalek` 2 が引いていた 4.1.3 は nightly でしか影響しないが、これで lock から消えた。
 
+### Removed
+
+- **OpenSSL バックエンド（`backend-openssl` / `backend-openssl-vendored`）を削除した**。暗号は純 Rust の
+  `backend-rustcrypto` だけになり、`openssl` / `openssl-sys` / `openssl-src` への依存も消えた。配布バイナリは以前から
+  RustCrypto 版だけなので、配布物の利用者に変化はない。OpenSSL 版で作った鍵・暗号文・署名はそのまま使える:
+  OpenSSL 版の出力を `tests/fixtures/openssl_backend/` に固定し、RustCrypto 版が復号・検証・署名できることをテストする
+  （それまでの `tests/interop.rs` / `tests/openssl_pqc.rs` の両バックエンド往復テストの代わり）。
+  バルク暗号化のスループットは OpenSSL 版より低い（4 GiB・tmpfs で暗号化 約 3.1 → 1.8 GiB/s、復号 約 2.5 → 1.1 GiB/s）。
+  `CryptoError::OpenSSL` は `CryptoError::Crypto` に改名した（メッセージは "Cryptographic operation failed: ..."）。
+
 ### Added
 
 - **MLS のメンバーの P2P の ID に複合 ID を使えるようにした**（`--mls-cmd ... --tri-id`）。credential の binding が

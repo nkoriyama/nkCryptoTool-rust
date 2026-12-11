@@ -41,8 +41,8 @@ pub enum CryptoError {
     #[error("Signature verification failed")]
     SignatureVerification,
 
-    #[error("An OpenSSL error occurred: {0}")]
-    OpenSSL(String),
+    #[error("Cryptographic operation failed: {0}")]
+    Crypto(String),
 
     #[error("A TPM error occurred: {0}")]
     TPM(String),

@@ -31,26 +31,26 @@ impl TpmKeyProvider {
         cmd.stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|e| {
-            CryptoError::OpenSSL(format!("Failed to spawn TPM tool {}: {}", args[0], e))
+            CryptoError::Crypto(format!("Failed to spawn TPM tool {}: {}", args[0], e))
         })?;
 
         if let Some(data) = stdin_data {
             let mut stdin = child
                 .stdin
                 .take()
-                .ok_or_else(|| CryptoError::OpenSSL("stdin not piped".to_string()))?;
+                .ok_or_else(|| CryptoError::Crypto("stdin not piped".to_string()))?;
             stdin
                 .write_all(data)
-                .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+                .map_err(|e| CryptoError::Crypto(e.to_string()))?;
         }
 
         let output = child
             .wait_with_output()
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+            .map_err(|e| CryptoError::Crypto(e.to_string()))?;
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
         if !output.status.success() {
-            return Err(CryptoError::OpenSSL(format!(
+            return Err(CryptoError::Crypto(format!(
                 "TPM tool {} failed: {}",
                 args[0], stderr
             )));

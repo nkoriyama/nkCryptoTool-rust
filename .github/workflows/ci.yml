@@ -86,7 +86,6 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libgtk-3-dev \
-            libssl-dev \
             pkg-config
 
       - name: Install Rust toolchain (stable)
@@ -102,14 +101,9 @@ jobs:
       - name: Mandate check (pre-flight)
         run: bash scripts/mandate_check.sh
 
-      - name: cargo build (full features, vendored openssl)
-        # Use backend-openssl-vendored to bypass ubuntu-latest libssl3
-        # idiosyncrasies in EVP_PKEY_Q_keygen for prime256v1 (observed in
-        # F4 CI: works in distrobox build-env Fedora libssl, fails on
-        # ubuntu-latest at runtime). Tracked in PHASE5_ROADMAP §3.1 for
-        # cross-platform native libssl resolution.
+      - name: cargo build (full features)
         run: |
-          cargo build --no-default-features --features "backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer"
+          cargo build --no-default-features --features "backend-rustcrypto gui-camera gui-notifications gui-screen-protection gui-file-transfer"
 
       # Release-blocking (P1-R4): a non-zero clippy exit fails the job.
       # `-D warnings` is intentionally NOT set — there is pre-existing clippy
@@ -120,12 +114,12 @@ jobs:
       - name: cargo clippy (release-blocking)
         run: |
           cargo clippy --all-targets --no-default-features \
-            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc"
+            --features "testing backend-rustcrypto gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc"
 
-      - name: cargo test (gui_test + integration, vendored openssl)
+      - name: cargo test (gui_test + integration)
         run: |
           cargo test --no-default-features \
-            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc"
+            --features "testing backend-rustcrypto gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc"
 
       # Run #[ignore]'d tests (notably src/network/iroh.rs internal tests
       # using a tight 2s handshake_timeout that is flaky on slow CI runners).
@@ -135,7 +129,7 @@ jobs:
         continue-on-error: true  # F4-X13 explicit allowance
         run: |
           cargo test --no-default-features \
-            --features "testing backend-openssl-vendored gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc" \
+            --features "testing backend-rustcrypto gui-camera gui-notifications gui-screen-protection gui-file-transfer experimental-hqc" \
             --lib -- --ignored
 
   # Windows: build (release-blocking) + clippy/test (advisory during rollout).
@@ -326,7 +320,6 @@ jobs:
             libxkbcommon-dev \
             libwayland-dev \
             libgtk-3-dev \
-            libssl-dev \
             pkg-config
 
       - name: cargo build (pure-Rust backend, no OpenSSL/GUI)

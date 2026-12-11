@@ -207,12 +207,12 @@ pub fn aead_encrypt_chunk(
         "aes-256-gcm" => aes_gcm_encrypt(key, nonce, aad, plaintext),
         "chacha20-poly1305" => {
             let cipher = ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| CryptoError::OpenSSL(format!("ChaCha20-Poly1305 key: {}", e)))?;
+                .map_err(|e| CryptoError::Crypto(format!("ChaCha20-Poly1305 key: {}", e)))?;
             let nonce_arr = ChaChaNonce::try_from(nonce)
                 .map_err(|_| CryptoError::Parameter("ChaCha20-Poly1305 nonce length".to_string()))?;
             cipher
                 .encrypt(&nonce_arr, ChaChaPayload { msg: plaintext, aad })
-                .map_err(|_| CryptoError::OpenSSL("ChaCha20-Poly1305 encrypt failed".to_string()))
+                .map_err(|_| CryptoError::Crypto("ChaCha20-Poly1305 encrypt failed".to_string()))
         }
         // `other` may be a header-derived string; escape it so a hostile
         // ciphertext cannot paint escape sequences via this error message.
@@ -247,7 +247,7 @@ pub fn aead_decrypt_chunk(
         "aes-256-gcm" => aes_gcm_decrypt(key, nonce, aad, ciphertext_and_tag)?,
         "chacha20-poly1305" => {
             let cipher = ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| CryptoError::OpenSSL(format!("ChaCha20-Poly1305 key: {}", e)))?;
+                .map_err(|e| CryptoError::Crypto(format!("ChaCha20-Poly1305 key: {}", e)))?;
             let nonce_arr = ChaChaNonce::try_from(nonce)
                 .map_err(|_| CryptoError::Parameter("ChaCha20-Poly1305 nonce length".to_string()))?;
             cipher
@@ -297,12 +297,6 @@ pub fn aead_decrypt_chunk_into(
         return Err(CryptoError::FileRead(
             "v3 chunk shorter than tag length".to_string(),
         ));
-    }
-    #[cfg(all(not(feature = "backend-rustcrypto"), feature = "backend-openssl"))]
-    {
-        if aead_algo.eq_ignore_ascii_case("aes-256-gcm") {
-            return aes_gcm_decrypt_into(key, nonce, aad, ciphertext_and_tag, out);
-        }
     }
     #[cfg(feature = "backend-rustcrypto")]
     {
@@ -354,18 +348,18 @@ pub fn decrypt_chunk_v3_into(
 #[cfg(feature = "backend-rustcrypto")]
 fn aes_gcm_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], pt: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| CryptoError::OpenSSL(format!("AES-256-GCM key: {}", e)))?;
+        .map_err(|e| CryptoError::Crypto(format!("AES-256-GCM key: {}", e)))?;
     let nonce_arr = AesNonce::try_from(nonce)
         .map_err(|_| CryptoError::Parameter("AES-256-GCM nonce length".to_string()))?;
     cipher
         .encrypt(&nonce_arr, AesPayload { msg: pt, aad })
-        .map_err(|_| CryptoError::OpenSSL("AES-256-GCM encrypt failed".to_string()))
+        .map_err(|_| CryptoError::Crypto("AES-256-GCM encrypt failed".to_string()))
 }
 
 #[cfg(feature = "backend-rustcrypto")]
 fn aes_gcm_decrypt(key: &[u8], nonce: &[u8], aad: &[u8], ct_tag: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| CryptoError::OpenSSL(format!("AES-256-GCM key: {}", e)))?;
+        .map_err(|e| CryptoError::Crypto(format!("AES-256-GCM key: {}", e)))?;
     let nonce_arr = AesNonce::try_from(nonce)
         .map_err(|_| CryptoError::Parameter("AES-256-GCM nonce length".to_string()))?;
     cipher
@@ -388,7 +382,7 @@ fn aes_gcm_decrypt_into(
 ) -> Result<()> {
     use aes_gcm::aead::AeadInOut;
     let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| CryptoError::OpenSSL(format!("AES-256-GCM key: {}", e)))?;
+        .map_err(|e| CryptoError::Crypto(format!("AES-256-GCM key: {}", e)))?;
     let nonce_arr = AesNonce::try_from(nonce)
         .map_err(|_| CryptoError::Parameter("AES-256-GCM nonce length".to_string()))?;
     out.clear();
@@ -399,118 +393,17 @@ fn aes_gcm_decrypt_into(
     Ok(())
 }
 
-#[cfg(all(not(feature = "backend-rustcrypto"), feature = "backend-openssl"))]
-fn aes_gcm_encrypt(key: &[u8], nonce: &[u8], aad: &[u8], pt: &[u8]) -> Result<Vec<u8>> {
-    use openssl::cipher::Cipher;
-    use openssl::cipher_ctx::CipherCtx;
-    let mut ctx = CipherCtx::new().map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.encrypt_init(Some(Cipher::aes_256_gcm()), None, None)
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.set_iv_length(nonce.len())
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.encrypt_init(None, Some(key), Some(nonce))
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    if !aad.is_empty() {
-        ctx.cipher_update(aad, None)
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    }
-    let mut out = vec![0u8; pt.len() + 16];
-    let n = ctx
-        .cipher_update(pt, Some(&mut out))
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    let m = ctx
-        .cipher_final(&mut out[n..])
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    out.truncate(n + m);
-    let mut tag = [0u8; V3_TAG_LEN];
-    ctx.tag(&mut tag)
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    out.extend_from_slice(&tag);
-    Ok(out)
-}
 
-#[cfg(all(not(feature = "backend-rustcrypto"), feature = "backend-openssl"))]
-fn aes_gcm_decrypt(key: &[u8], nonce: &[u8], aad: &[u8], ct_tag: &[u8]) -> Result<Vec<u8>> {
-    use openssl::cipher::Cipher;
-    use openssl::cipher_ctx::CipherCtx;
-    let split = ct_tag.len() - V3_TAG_LEN;
-    let ct = &ct_tag[..split];
-    let tag = &ct_tag[split..];
-    let mut ctx = CipherCtx::new().map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.decrypt_init(Some(Cipher::aes_256_gcm()), None, None)
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.set_iv_length(nonce.len())
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.decrypt_init(None, Some(key), Some(nonce))
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    if !aad.is_empty() {
-        ctx.cipher_update(aad, None)
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    }
-    ctx.set_tag(tag)
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    let mut out = vec![0u8; ct.len() + 16];
-    let n = ctx
-        .cipher_update(ct, Some(&mut out))
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    let m = ctx
-        .cipher_final(&mut out[n..])
-        .map_err(|_| CryptoError::SignatureVerification)?;
-    out.truncate(n + m);
-    Ok(out)
-}
 
-#[cfg(all(not(feature = "backend-rustcrypto"), feature = "backend-openssl"))]
-fn aes_gcm_decrypt_into(
-    key: &[u8],
-    nonce: &[u8],
-    aad: &[u8],
-    ct_tag: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    use openssl::cipher::Cipher;
-    use openssl::cipher_ctx::CipherCtx;
-    let split = ct_tag.len() - V3_TAG_LEN;
-    let ct = &ct_tag[..split];
-    let tag = &ct_tag[split..];
-    let mut ctx = CipherCtx::new().map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.decrypt_init(Some(Cipher::aes_256_gcm()), None, None)
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.set_iv_length(nonce.len())
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    ctx.decrypt_init(None, Some(key), Some(nonce))
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    if !aad.is_empty() {
-        ctx.cipher_update(aad, None)
-            .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    }
-    ctx.set_tag(tag)
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    // GCM output length equals the ciphertext length; grow `out` only when a
-    // chunk is larger than any seen so far (the newly grown tail is the only
-    // region zero-filled, the rest is overwritten by cipher_update below).
-    let needed = ct.len() + V3_TAG_LEN;
-    if out.len() < needed {
-        out.resize(needed, 0);
-    }
-    let n = ctx
-        .cipher_update(ct, Some(&mut out[..]))
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
-    let m = ctx
-        .cipher_final(&mut out[n..])
-        .map_err(|_| CryptoError::SignatureVerification)?;
-    out.truncate(n + m);
-    Ok(())
-}
 
-#[cfg(not(any(feature = "backend-rustcrypto", feature = "backend-openssl")))]
+#[cfg(not(feature = "backend-rustcrypto"))]
 fn aes_gcm_encrypt(_key: &[u8], _nonce: &[u8], _aad: &[u8], _pt: &[u8]) -> Result<Vec<u8>> {
     Err(CryptoError::Parameter(
         "No AEAD backend enabled for v3 chunks".to_string(),
     ))
 }
 
-#[cfg(not(any(feature = "backend-rustcrypto", feature = "backend-openssl")))]
+#[cfg(not(feature = "backend-rustcrypto"))]
 fn aes_gcm_decrypt(_key: &[u8], _nonce: &[u8], _aad: &[u8], _ct_tag: &[u8]) -> Result<Vec<u8>> {
     Err(CryptoError::Parameter(
         "No AEAD backend enabled for v3 chunks".to_string(),
@@ -536,7 +429,7 @@ pub fn hkdf_expand(prk_secret: &[u8], salt: &[u8], info: &[u8], out_len: usize) 
     let mut okm = Zeroizing::new(vec![0u8; out_len]);
     let hk = Hkdf::<Sha3_256>::new(Some(salt), prk_secret);
     hk.expand(info, &mut okm)
-        .map_err(|e| CryptoError::OpenSSL(e.to_string()))?;
+        .map_err(|e| CryptoError::Crypto(e.to_string()))?;
     drop(hk);
     Ok(okm)
 }
