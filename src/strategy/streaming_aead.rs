@@ -38,6 +38,17 @@ pub const V3_TAG_LEN: usize = 16;
 pub const V3_SESSION_ID_LEN: usize = 16;
 pub const V3_FLAG_INTERMEDIATE: u8 = 0x00;
 pub const V3_FLAG_FINAL: u8 = 0x01;
+/// session id (16) || counter (4, BE) || flags (1).
+pub const V3_AAD_LEN: usize = V3_SESSION_ID_LEN + V3_COUNTER_LEN + 1; // 21 bytes
+
+// The nonce and AAD builders live in `v3_layout`, a dependency-free file that
+// is formally verified on its own (see that file and `verify/anneal/`). It
+// spells the lengths as literals; these assertions tie them to the constants.
+pub use super::v3_layout::{build_aad, build_nonce};
+const _: () = assert!(V3_NONCE_PREFIX_LEN == 8);
+const _: () = assert!(V3_NONCE_LEN == 12);
+const _: () = assert!(V3_SESSION_ID_LEN == 16);
+const _: () = assert!(V3_AAD_LEN == 21);
 pub const V3_DEFAULT_CHUNK_SIZE: u32 = 1024 * 1024;
 
 /// Largest chunk size a v3 header may declare (64 MiB, 64x the default).
@@ -257,11 +268,9 @@ pub fn decrypt_chunk_v3_into(
     is_final: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    if nonce_prefix.len() != V3_NONCE_PREFIX_LEN {
-        return Err(CryptoError::Parameter(
-            "v3 nonce prefix not initialized".to_string(),
-        ));
-    }
+    let nonce_prefix: &[u8; V3_NONCE_PREFIX_LEN] = nonce_prefix.try_into().map_err(|_| {
+        CryptoError::Parameter("v3 nonce prefix not initialized".to_string())
+    })?;
     let sid = sid.ok_or(CryptoError::Parameter(
         "v3 file session id not set".to_string(),
     ))?;
@@ -452,25 +461,6 @@ pub fn compute_session_id(header_bytes: &[u8]) -> [u8; V3_SESSION_ID_LEN] {
     let mut id = [0u8; V3_SESSION_ID_LEN];
     id.copy_from_slice(&digest[..V3_SESSION_ID_LEN]);
     id
-}
-
-/// Builds the 12-byte v3 nonce from 8-byte prefix + 4-byte big-endian counter.
-pub fn build_nonce(prefix: &[u8], counter: u32) -> [u8; V3_NONCE_LEN] {
-    assert_eq!(prefix.len(), V3_NONCE_PREFIX_LEN);
-    let mut nonce = [0u8; V3_NONCE_LEN];
-    nonce[..V3_NONCE_PREFIX_LEN].copy_from_slice(prefix);
-    nonce[V3_NONCE_PREFIX_LEN..].copy_from_slice(&counter.to_be_bytes());
-    nonce
-}
-
-/// Builds the v3 AAD = session_id (16) || counter (4 BE) || flags (1).
-pub fn build_aad(session_id: &[u8], counter: u32, flags: u8) -> Vec<u8> {
-    assert_eq!(session_id.len(), V3_SESSION_ID_LEN);
-    let mut aad = Vec::with_capacity(V3_SESSION_ID_LEN + V3_COUNTER_LEN + 1);
-    aad.extend_from_slice(session_id);
-    aad.extend_from_slice(&counter.to_be_bytes());
-    aad.push(flags);
-    aad
 }
 
 /// HKDF-Expand a single PRK into a key with the given info label.

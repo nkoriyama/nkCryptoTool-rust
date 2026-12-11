@@ -16,6 +16,7 @@ pub mod hybrid;
 pub mod multi;
 pub mod pqc;
 pub mod streaming_aead;
+pub mod v3_layout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrategyType {

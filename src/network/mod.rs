@@ -865,12 +865,9 @@ impl NetworkProcessor {
         // Per-chunk one-shot AEAD (v3 framing). `iv` (shared from the handshake,
         // unique per transfer) supplies both the nonce prefix and the session id;
         // the monotonic counter makes every (key, nonce) unique within a transfer.
-        if iv.len() < V3_NONCE_PREFIX_LEN {
-            return Err(CryptoError::Parameter(
-                "file transfer iv shorter than nonce prefix".to_string(),
-            ));
-        }
-        let prefix = &iv[..V3_NONCE_PREFIX_LEN];
+        let prefix: &[u8; V3_NONCE_PREFIX_LEN] = iv.first_chunk().ok_or_else(|| {
+            CryptoError::Parameter("file transfer iv shorter than nonce prefix".to_string())
+        })?;
         let mut session_id = [0u8; V3_SESSION_ID_LEN];
         let m = iv.len().min(V3_SESSION_ID_LEN);
         session_id[..m].copy_from_slice(&iv[..m]);
@@ -988,12 +985,9 @@ impl NetworkProcessor {
     ) -> Result<()> {
         // Per-chunk one-shot AEAD (v3 framing) — mirror of the receive setup so
         // both peers derive the identical prefix/session id from the shared `iv`.
-        if iv.len() < V3_NONCE_PREFIX_LEN {
-            return Err(CryptoError::Parameter(
-                "file transfer iv shorter than nonce prefix".to_string(),
-            ));
-        }
-        let prefix = &iv[..V3_NONCE_PREFIX_LEN];
+        let prefix: &[u8; V3_NONCE_PREFIX_LEN] = iv.first_chunk().ok_or_else(|| {
+            CryptoError::Parameter("file transfer iv shorter than nonce prefix".to_string())
+        })?;
         let mut session_id = [0u8; V3_SESSION_ID_LEN];
         let m = iv.len().min(V3_SESSION_ID_LEN);
         session_id[..m].copy_from_slice(&iv[..m]);
